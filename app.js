@@ -123,6 +123,9 @@ const state = {
   tenantId: null,
   user: null,
   rewards: null,
+  rewardsAt: null,
+  wallet: null,
+  walletAt: null,
   afkRunning: false,
   afkStoppedByCap: false,
   afkCapReachedAt: null,
@@ -135,6 +138,7 @@ const state = {
   lastHeartbeat: null,
   lastLoginAt: null,
   lastAutoClaimDay: null,
+  loggingIn: false,
   pendingChallenge: null,
   pendingIdentifier: null,
   logs: [],
@@ -321,7 +325,9 @@ async function login(identifier, password) {
   log('info', '登录成功');
 
   // 后台异步获取用户信息（不阻塞启动）
-  afterLogin().catch((e) => log('warn', `获取账号信息失败: ${e.message}`));
+  afterLogin()
+    .catch((e) => log('warn', `获取账号信息失败: ${e.message}`))
+    .finally(() => { state.loggingIn = false; });
   return { ok: true };
 }
 
@@ -356,6 +362,7 @@ async function afterLogin() {
 
   // tenant 就绪后立刻启动服务（签到 + 挂机 + 调度器）
   await startServices();
+  state.loggingIn = false;
 }
 
 // ---------------- 签到 ----------------
@@ -364,9 +371,11 @@ async function refreshRewards() {
   const r = await request('GET', `/api/tenants/${state.tenantId}/rewards`);
   if (r.status === 200 && r.body) {
     state.rewards = r.body;
+    state.rewardsAt = Date.now();
     return r.body;
   }
-  return null;
+  // 失败时返回缓存（429 限流很常见，不该让界面数据消失）
+  return state.rewards || null;
 }
 
 async function tryClaim(force = false) {
@@ -817,14 +826,23 @@ async function load(){
       document.getElementById('altareDetail').textContent =
         (d.user.email || '') + ' · 邮箱验证=' + (d.user.emailVerified ? '是' : '否') +
         ' · tenant ' + (d.tenantId||'').slice(0,8);
-    } else {
-      document.getElementById('altareHint').textContent =
-        d.pendingChallenge ? '等待验证码' : '未连接 Altare 账号';
+    } else if(d.pendingChallenge){
+      document.getElementById('altareHint').textContent = '等待验证码';
+    } else if(!d.loggingIn){
+      // 只有确认没在登录中，才显示"未连接"，避免过渡期误报
+      const hint = document.getElementById('altareHint');
+      if(!hint.innerHTML.includes('正在')) hint.textContent = '未连接 Altare 账号';
     }
 
     if(d.wallet!=null){
       document.getElementById('bal').textContent = m(d.wallet.balanceCents);
-      document.getElementById('balSub').textContent = d.wallet.balanceCents+' 分 ('+(d.wallet.balanceCents/250).toFixed(0)+' bolts)';
+      const age = d.walletAge;
+      const ageText = age == null ? ''
+        : age < 10 ? ' · 刚刚'
+        : age < 60 ? (' · ' + age + '秒前')
+        : (' · ' + Math.floor(age/60) + '分钟前');
+      document.getElementById('balSub').textContent =
+        d.wallet.balanceCents+' 分 ('+(d.wallet.balanceCents/250).toFixed(0)+' bolts)'+ageText;
     }
     if(rw.afk){
       const e = rw.afk.earnedTodayCents||0, c = rw.afk.dailyCapCents||1;
@@ -875,28 +893,64 @@ async function altareLogin(){
   const pw=document.getElementById('apw').value;
   if(!id||!pw){ err.textContent='请填写账号和密码'; return; }
   btn.disabled=true; btn.textContent='连接中...'; err.textContent='';
+
+  // 进入"连接中"过渡态：隐藏表单错误，显示进度提示
+  document.getElementById('altareHint').innerHTML =
+    '<span style="color:#60a5fa">正在连接 Altare，请稍候…</span>';
+
   try{
     const r=await fetch('/api/login',{
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({identifier:id, password:pw})
     });
     const d=await r.json();
+
     if(d.ok){
-      err.textContent='';
       document.getElementById('apw').value='';
-      setTimeout(load, 1500);
+      // 轮询等待数据就绪（最多 30 秒），期间不显示任何红字
+      await waitForConnected(30);
+      load();
       return;
     }
+
     if(d.needChallenge){
       document.getElementById('chBox').style.display='block';
       document.getElementById('acode').focus();
       err.textContent='该账号需要验证码，请查收邮箱/短信';
+      document.getElementById('altareHint').textContent='等待验证码';
       btn.textContent='等待验证码'; btn.style.opacity='0.5';
       return;
     }
+
     err.textContent=d.error||'登录失败';
-  }catch(e){ err.textContent='请求失败: '+e.message; }
+    document.getElementById('altareHint').textContent='未连接 Altare 账号';
+  }catch(e){
+    err.textContent='请求失败: '+e.message;
+    document.getElementById('altareHint').textContent='未连接 Altare 账号';
+  }
   btn.disabled=false; btn.textContent='连接并启动挂机'; btn.style.opacity='1';
+}
+
+// 轮询 status 直到 user 与 tenantId 就绪（登录后数据是异步填充的）
+async function waitForConnected(maxSeconds){
+  for(let i=0;i<maxSeconds;i++){
+    try{
+      const r=await fetch('/api/status');
+      if(r.ok){
+        const d=await r.json();
+        if(d.user && d.tenantId){
+          document.getElementById('altareHint').textContent='';
+          return true;
+        }
+        // 持续展示倒计时，避免用户以为卡住
+        const left=maxSeconds-i;
+        document.getElementById('altareHint').innerHTML =
+          '<span style="color:#60a5fa">正在同步账号数据… ('+left+'s)</span>';
+      }
+    }catch(_){}
+    await new Promise(res=>setTimeout(res,1000));
+  }
+  return false;
 }
 
 async function submitCode(){
@@ -990,6 +1044,7 @@ const server = http.createServer(async (req, res) => {
   // 登录接口
   if (url === '/api/login' && req.method === 'POST') {
     const body = await readBody(req);
+    state.loggingIn = true;
     try {
       const res1 = await bootstrap(body.identifier, body.password);
 
@@ -1121,19 +1176,25 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (url === '/api/status') {
-    let wallet = null;
+    // 钱包：成功则缓存；失败（429 等）复用上次缓存，避免前端余额忽隐忽现
     try {
       const w = await request('GET', `/api/tenants/${state.tenantId}/wallet`);
-      if (w.status === 200) wallet = w.body;
+      if (w.status === 200 && w.body) {
+        state.wallet = w.body;
+        state.walletAt = Date.now();
+      }
     } catch { }
 
     const up = Date.now() - new Date(state.startedAt).getTime();
     const h = Math.floor(up / 3600000), mn = Math.floor((up % 3600000) / 60000);
+    const walletAge = state.walletAt ? Math.round((Date.now() - state.walletAt) / 1000) : null;
 
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({
       user: state.user, tenantId: state.tenantId,
-      rewards: state.rewards, wallet,
+      rewards: state.rewards,
+      wallet: state.wallet || null,
+      walletAge,
       afkRunning: state.afkRunning,
       afkStoppedByCap: state.afkStoppedByCap,
       heartbeatCount: state.heartbeatCount,
@@ -1141,6 +1202,7 @@ const server = http.createServer(async (req, res) => {
       uptime: `${h}h${mn}m`,
       panelAuthEnabled: panelAuth.enabled,
       pendingChallenge: !!state.pendingChallenge,
+      loggingIn: !!state.loggingIn,
       logs: state.logs.slice(0, 80),
     }));
   }
