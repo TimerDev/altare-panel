@@ -1,0 +1,13 @@
+{
+  "name": "altare-auto-panel",
+  "version": "1.0.0",
+  "description": "Altare 自动签到 + AFK 挂机面板",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {}
+}

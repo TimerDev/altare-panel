@@ -1,0 +1,22 @@
+# 运行时数据（含凭据，绝不提交）
+data/
+test-data/
+*.log
+
+# Node
+node_modules/
+npm-debug.log*
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+*~
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 环境变量
+.env
+.env.local

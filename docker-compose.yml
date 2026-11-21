@@ -1,0 +1,21 @@
+services:
+  altare-panel:
+    build: .
+    image: altare-panel:latest
+    container_name: altare-panel
+    restart: unless-stopped
+    ports:
+      # 左边是宿主机端口，可按需改（比如 8899:8899）
+      - "8899:8899"
+    volumes:
+      # 持久化凭据和状态，容器重建不丢登录
+      - ./data:/app/data
+    environment:
+      - TZ=Asia/Shanghai
+      - PORT=8899
+      - DATA_DIR=/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

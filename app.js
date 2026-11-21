@@ -1,0 +1,1138 @@
+#!/usr/bin/env node
+/**
+ * Altare 自动签到 + AFK 挂机面板（Docker 版）
+ *
+ * 特性：
+ *  - 网页登录（首次访问填账号密码，凭据存本地，不硬编码）
+ *  - 每日自动签到（按服务端 UTC 日切）
+ *  - AFK 挂机：30 秒心跳，与网页行为一致
+ *  - 达到日上限自动停止，次日服务端归零后自动重启
+ *  - 429 限流不中断会话，指数退避恢复
+ */
+
+const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+// ---------------- 配置 ----------------
+const CONFIG = {
+  port: parseInt(process.env.PORT || '8899', 10),
+  baseUrl: process.env.ALTARE_BASE_URL || 'https://console.altare.gg',
+  dataDir: process.env.DATA_DIR || path.join(__dirname, 'data'),
+  afkHeartbeatMs: 30000,
+  claimCheckMs: 10 * 60 * 1000,
+  sessionTtlMs: 7 * 24 * 3600 * 1000,   // 网页会话 7 天
+};
+
+if (!fs.existsSync(CONFIG.dataDir)) {
+  fs.mkdirSync(CONFIG.dataDir, { recursive: true });
+}
+
+const CRED_FILE = path.join(CONFIG.dataDir, 'credentials.json');
+const STATE_FILE = path.join(CONFIG.dataDir, 'state.json');
+const SETTINGS_FILE = path.join(CONFIG.dataDir, 'settings.json');
+
+// 用户可配置项
+const DEFAULT_SETTINGS = {
+  claimHour: 8,          // 每天几点尝试签到（本地时间 0-23）
+  claimMinute: 0,        // 几分
+  claimJitterMinutes: 20, // 随机波动范围（±N 分钟），0 = 不波动
+  autoClaim: true,       // 是否启用定时签到
+  autoAfk: true,         // 是否自动 AFK
+};
+
+function loadSettings() {
+  const s = loadJson(SETTINGS_FILE, {});
+  return { ...DEFAULT_SETTINGS, ...s };
+}
+
+function saveSettings(s) {
+  saveJson(SETTINGS_FILE, s);
+}
+
+let settings = loadSettings();
+
+// 每天生成一个随机的签到时刻（基准时间 ± jitter 分钟）
+// 用日期做种子，保证同一天内多次计算得到同一时刻
+function getTodayClaimTime(dayKey) {
+  const baseMinutes = settings.claimHour * 60 + settings.claimMinute;
+  const jitter = Math.max(0, settings.claimJitterMinutes || 0);
+
+  if (jitter === 0) {
+    return { totalMinutes: baseMinutes, base: baseMinutes, delta: 0 };
+  }
+
+  // 用日期字符串生成稳定随机数（同一天固定）
+  let seed = 0;
+  for (let i = 0; i < dayKey.length; i++) {
+    seed = (seed * 31 + dayKey.charCodeAt(i)) >>> 0;
+  }
+  // xorshift 打散
+  seed ^= seed << 13; seed >>>= 0;
+  seed ^= seed >> 17; seed >>>= 0;
+  seed ^= seed << 5; seed >>>= 0;
+
+  const span = jitter * 2 + 1;
+  const offset = (seed % span) - jitter;   // -jitter .. +jitter
+
+  let total = baseMinutes + offset;
+  // 限制在 0..1439
+  total = Math.max(0, Math.min(1439, total));
+
+  return { totalMinutes: total, base: baseMinutes, delta: total - baseMinutes };
+}
+
+function describeClaimTime(dayKey) {
+  const { totalMinutes, base, delta } = getTodayClaimTime(dayKey || new Date().toISOString().slice(0, 10));
+  const hh = String(Math.floor(totalMinutes / 60)).padStart(2, '0');
+  const mm = String(totalMinutes % 60).padStart(2, '0');
+  const sign = delta > 0 ? '+' : '';
+  return {
+    today: `${hh}:${mm}`,
+    base: `${String(settings.claimHour).padStart(2, '0')}:${String(settings.claimMinute).padStart(2, '0')}`,
+    delta,
+    deltaText: delta === 0 ? '无波动' : `${sign}${delta} 分钟`,
+  };
+}
+
+// ---------------- 持久化 ----------------
+function loadJson(file, fallback) {
+  try {
+    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch { }
+  return fallback;
+}
+
+function saveJson(file, obj) {
+  try {
+    fs.writeFileSync(file, JSON.stringify(obj, null, 2), { mode: 0o600 });
+  } catch (e) {
+    console.error('保存失败', file, e.message);
+  }
+}
+
+// 页面登录会话（内存中，重启失效，需重新登录）
+const webSessions = new Map();
+
+function newWebSession() {
+  const sid = crypto.randomBytes(24).toString('hex');
+  webSessions.set(sid, { createdAt: Date.now() });
+  return sid;
+}
+
+function checkWebSession(req) {
+  const cookie = req.headers.cookie || '';
+  const m = cookie.match(/sid=([a-f0-9]+)/);
+  if (!m) return false;
+  const s = webSessions.get(m[1]);
+  if (!s) return false;
+  if (Date.now() - s.createdAt > CONFIG.sessionTtlMs) {
+    webSessions.delete(m[1]);
+    return false;
+  }
+  return true;
+}
+
+// ---------------- 运行状态 ----------------
+const state = {
+  token: null,
+  tenantId: null,
+  user: null,
+  rewards: null,
+  afkRunning: false,
+  afkStoppedByCap: false,
+  afkCapReachedAt: null,
+  afkConsecutiveErrors: 0,
+  afkRestartTimer: null,
+  afkRestartAttempts: 0,
+  afkTimer: null,
+  claimTimer: null,
+  heartbeatCount: 0,
+  lastHeartbeat: null,
+  lastLoginAt: null,
+  lastAutoClaimDay: null,
+  pendingChallenge: null,
+  pendingIdentifier: null,
+  logs: [],
+  startedAt: new Date().toISOString(),
+};
+
+function log(level, msg) {
+  const line = `[${new Date().toISOString()}] [${level}] ${msg}`;
+  console.log(line);
+  state.logs.unshift({ t: new Date().toISOString(), level, msg });
+  if (state.logs.length > 300) state.logs.length = 300;
+}
+
+// ---------------- HTTP 客户端 ----------------
+function request(method, urlPath, body, opts = {}) {
+  return new Promise((resolve) => {
+    const url = new URL(CONFIG.baseUrl + urlPath);
+    const data = body === undefined ? null : JSON.stringify(body);
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36',
+      'Origin': CONFIG.baseUrl,
+      'Accept': 'application/json',
+      ...(opts.headers || {}),
+    };
+    if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
+    if (data) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(data);
+    }
+
+    const req = https.request({
+      hostname: url.hostname,
+      port: 443,
+      path: url.pathname + url.search,
+      method,
+      headers,
+      timeout: opts.timeout || 25000,
+    }, (res) => {
+      let raw = '';
+      res.on('data', (c) => (raw += c));
+      res.on('end', () => {
+        let json = null;
+        try { json = raw ? JSON.parse(raw) : null; } catch { }
+        resolve({ status: res.statusCode, body: json, raw });
+      });
+    });
+    req.on('timeout', () => { req.destroy(new Error('timeout')); });
+    req.on('error', (e) => resolve({ status: 0, body: null, raw: e.message }));
+    if (data) req.write(data);
+    req.end();
+  });
+}
+
+// ---------------- 登录 ----------------
+// 登录结果可能是：
+//   200 + {token}                     → 成功
+//   200 + {status:'challenge', ...}   → 需要两步验证码
+//   4xx                               → 失败
+async function loginAttempt(identifier, password) {
+  const r = await request('POST', '/api/auth/login', {
+    identifier,
+    password,
+    rememberMe: true,
+  }, { headers: { 'Content-Type': 'application/json' } });
+  return r;
+}
+
+// 处理 challenge：把待验证状态挂到 state，由网页端提交 code
+function setPendingChallenge(r) {
+  const ch = r.body?.challenge;
+  state.pendingChallenge = {
+    challengeId: ch?.challengeId || ch?.id || ch?.challenge || null,
+    raw: ch,
+    identifier: state.pendingIdentifier,
+    createdAt: new Date().toISOString(),
+    resendAvailableAt: Date.now() + 30000,
+  };
+  log('warn', `登录需要验证码，challengeId=${JSON.stringify(state.pendingChallenge.challengeId)}`);
+  log('info', '请查看邮箱/按页面提示，在面板输入验证码完成登录');
+}
+
+async function submitChallenge(code) {
+  if (!state.pendingChallenge) throw new Error('没有待验证的登录');
+  const { challengeId } = state.pendingChallenge;
+  log('info', `提交验证码 ${code} ...`);
+
+  const r = await request('POST', '/api/auth/login/challenge', {
+    challengeId,
+    code,
+  }, { headers: { 'Content-Type': 'application/json' } });
+
+  if (r.status === 200 && r.body?.token) {
+    state.token = r.body.token;
+    state.lastLoginAt = new Date().toISOString();
+    state.pendingChallenge = null;
+    log('success', '验证码校验通过，登录成功');
+    await afterLogin();
+    return true;
+  }
+  if (r.status === 200 && r.body?.status === 'challenge') {
+    setPendingChallenge(r);
+    throw new Error('还需要进一步验证');
+  }
+  const msg = r.body?.error || r.raw?.slice(0, 120) || `HTTP ${r.status}`;
+  log('error', `验证码校验失败: ${msg}`);
+  throw new Error(msg);
+}
+
+async function resendChallenge() {
+  if (!state.pendingChallenge) throw new Error('没有待验证的登录');
+  if (Date.now() < (state.pendingChallenge.resendAvailableAt || 0)) {
+    throw new Error('重发过于频繁，请稍后再试');
+  }
+  const r = await request('POST', '/api/auth/login/challenge/resend', {
+    challengeId: state.pendingChallenge.challengeId,
+  }, { headers: { 'Content-Type': 'application/json' } });
+
+  if (r.status === 200) {
+    state.pendingChallenge.resendAvailableAt = Date.now() + 60000;
+    log('success', '验证码已重新发送');
+    return true;
+  }
+  const msg = r.body?.error || `HTTP ${r.status}`;
+  log('warn', `重发失败: ${msg}`);
+  throw new Error(msg);
+}
+
+async function login(identifier, password) {
+  log('info', `登录 ${identifier} ...`);
+  state.pendingIdentifier = identifier;
+
+  let r = null;
+  for (let i = 0; i < 6; i++) {
+    r = await loginAttempt(identifier, password);
+
+    // 成功
+    if (r.status === 200 && r.body?.token) break;
+
+    // 需要验证码
+    if (r.status === 200 && r.body?.status === 'challenge') {
+      setPendingChallenge(r);
+      return { needChallenge: true };
+    }
+
+    // 限流重试
+    if (r.status === 429 || r.body?.code === 'TRAFFIC_BUSY') {
+      const wait = Math.min(5 * (i + 1), 30);
+      log('warn', `服务繁忙(429)，${wait}s 后重试 (${i + 1}/6)`);
+      await new Promise((res) => setTimeout(res, wait * 1000));
+      continue;
+    }
+    break;
+  }
+
+  if (r.status === 200 && r.body?.status === 'challenge') {
+    setPendingChallenge(r);
+    return { needChallenge: true };
+  }
+
+  if (r.status !== 200 || !r.body?.token) {
+    const msg = r.body?.error || r.raw?.slice(0, 120) || `HTTP ${r.status}`;
+    throw new Error(`登录失败: ${msg}`);
+  }
+
+  state.token = r.body.token;
+  state.lastLoginAt = new Date().toISOString();
+  state.pendingChallenge = null;
+  log('info', '登录成功');
+  await afterLogin();
+  return { ok: true };
+}
+
+// 登录成功后的公共收尾
+async function afterLogin() {
+  const me = await request('GET', '/api/auth/me');
+  if (me.body?.user) {
+    state.user = me.body.user;
+    log('info', `账号: ${state.user.tag} · 邮箱验证=${state.user.emailVerified}`);
+  }
+
+  let t = null;
+  for (let i = 0; i < 5; i++) {
+    const tenants = await request('GET', '/api/tenants');
+    t = tenants.body?.items?.[0];
+    if (t) break;
+    log('warn', `取 tenant 失败(${tenants.status})，重试 ${i + 1}/5`);
+    await new Promise((r2) => setTimeout(r2, 2000 * (i + 1)));
+  }
+  if (!t) throw new Error('找不到 tenant（可能被限流）');
+  state.tenantId = t.id;
+  log('info', `tenant: ${t.name} (${t.packageId})`);
+
+  saveJson(STATE_FILE, {
+    identifier: state.pendingIdentifier || state.user?.username,
+    userTag: state.user?.tag,
+    tenantId: state.tenantId,
+    lastLoginAt: state.lastLoginAt,
+  });
+}
+
+// ---------------- 签到 ----------------
+async function refreshRewards() {
+  if (!state.tenantId) return null;
+  const r = await request('GET', `/api/tenants/${state.tenantId}/rewards`);
+  if (r.status === 200 && r.body) {
+    state.rewards = r.body;
+    return r.body;
+  }
+  return null;
+}
+
+async function tryClaim(force = false) {
+  const rw = await refreshRewards();
+  if (!rw) { log('warn', '读取奖励状态失败'); return { ok: false, reason: '读取状态失败' }; }
+
+  if (!rw.daily?.canClaim) {
+    if (force) {
+      const last = rw.daily?.lastClaimISO;
+      log('info', `今日已签到（上次 ${last}），连签 ${rw.daily?.currentStreak} 天`);
+      return { ok: false, reason: '今日已签到', streak: rw.daily?.currentStreak, lastClaimISO: last };
+    }
+    return { ok: false, reason: 'already', streak: rw.daily?.currentStreak };
+  }
+
+  log('info', '执行签到...');
+  const r = await request('POST', `/api/tenants/${state.tenantId}/rewards/claim`, {});
+
+  if (r.status === 200) {
+    const cents = r.body?.totalRewardCents ?? 0;
+    const base = r.body?.baseRewardCents ?? 0;
+    const bonus = r.body?.streakBonusCents ?? 0;
+    log('success', `签到成功 +${(cents / 100).toFixed(2)} 美元（基础 ${(base / 100).toFixed(2)} + 连签 ${(bonus / 100).toFixed(2)}）`);
+    await refreshRewards();
+    return { ok: true, cents, base, bonus };
+  }
+
+  const msg = r.body?.error || '';
+  if (/already claimed/i.test(msg)) {
+    log('info', '今日已签到（服务端返回）');
+    await refreshRewards();
+    return { ok: false, reason: '今日已签到' };
+  }
+
+  log('warn', `签到返回 ${r.status}: ${msg.slice(0, 80)}`);
+  return { ok: false, reason: msg || `HTTP ${r.status}` };
+}
+
+// ---------------- AFK ----------------
+async function startAfk() {
+  if (state.afkRunning) return true;
+  if (!state.tenantId) return false;
+
+  log('info', '启动 AFK 会话...');
+  const r = await request('POST', `/api/tenants/${state.tenantId}/rewards/afk/start`, {});
+
+  if (r.status === 200) {
+    state.afkRunning = true;
+    state.afkStoppedByCap = false;
+    state.afkConsecutiveErrors = 0;
+    log('success', 'AFK 已启动');
+    startHeartbeatLoop();
+    await refreshRewards();
+    return true;
+  }
+
+  const err = r.body?.error || r.raw?.slice(0, 150) || `HTTP ${r.status}`;
+
+  // 409 = 服务端已有会话，接管
+  if (r.status === 409 || /already have an AFK connection/i.test(String(err))) {
+    log('info', '服务端已有 AFK 会话，接管');
+    state.afkRunning = true;
+    state.afkStoppedByCap = false;
+    state.afkConsecutiveErrors = 0;
+    startHeartbeatLoop();
+    await refreshRewards();
+    return true;
+  }
+
+  // 429 = 限流，稍后重试
+  if (r.status === 429) {
+    log('warn', 'AFK 启动被限流，稍后重试');
+    return false;
+  }
+
+  log('error', `AFK 启动失败: ${err}`);
+  if (/cap|token|verify|challenge/i.test(String(err))) {
+    log('warn', '需要人机验证：请在浏览器打开 Altare 的 AFK 页面手动通过一次');
+  }
+  return false;
+}
+
+function startHeartbeatLoop() {
+  if (state.afkTimer) { clearInterval(state.afkTimer); state.afkTimer = null; }
+
+  state.afkTimer = setInterval(async () => {
+    try {
+      const hb = await request('POST', `/api/tenants/${state.tenantId}/rewards/afk/heartbeat`, {});
+
+      if (hb.status === 429) {
+        state.afkConsecutiveErrors++;
+        log('warn', `心跳限流(429)，会话保持 (连续${state.afkConsecutiveErrors}次)`);
+        return;
+      }
+
+      if (hb.status === 400 || hb.status === 404) {
+        // 会话已失效
+        state.afkConsecutiveErrors++;
+        if (state.afkConsecutiveErrors >= 3) {
+          log('warn', `会话已失效(${hb.status})，重建`);
+          stopAfk();
+          scheduleAfkRestart(15000);
+        }
+        return;
+      }
+
+      if (hb.status !== 200) {
+        state.afkConsecutiveErrors++;
+        if (state.afkConsecutiveErrors <= 10) {
+          log('warn', `心跳异常 ${hb.status}（连续${state.afkConsecutiveErrors}次，会话保持）`);
+          return;
+        }
+        log('warn', `心跳连续失败 ${state.afkConsecutiveErrors} 次，重建会话`);
+        stopAfk();
+        scheduleAfkRestart(15000);
+        return;
+      }
+
+      // 成功
+      state.heartbeatCount++;
+      state.afkConsecutiveErrors = 0;
+      state.lastHeartbeat = new Date().toISOString();
+
+      // 每 20 次心跳检查日上限
+      if (state.heartbeatCount % 20 === 0) {
+        await refreshRewards();
+        const afk = state.rewards?.afk;
+        if (afk && afk.dailyCapCents > 0) {
+          const earned = afk.earnedTodayCents ?? 0;
+          const cap = afk.dailyCapCents;
+          if (earned >= cap) {
+            log('success', `已达日上限 ${(cap / 100).toFixed(2)} 美元，停止挂机等次日`);
+            stopAfk();
+            state.afkStoppedByCap = true;
+            state.afkCapReachedAt = new Date().toISOString();
+            return;
+          }
+          log('info', `收益 ${(earned / 100).toFixed(2)} / ${(cap / 100).toFixed(2)} 美元`);
+        }
+      }
+    } catch (e) {
+      state.afkConsecutiveErrors++;
+      log('warn', `心跳异常: ${e.message}`);
+    }
+  }, CONFIG.afkHeartbeatMs);
+}
+
+function scheduleAfkRestart(delayMs = 10000) {
+  if (state.afkRestartTimer) clearTimeout(state.afkRestartTimer);
+  state.afkRestartAttempts = (state.afkRestartAttempts || 0) + 1;
+  const delay = Math.min(delayMs * Math.pow(1.6, state.afkRestartAttempts - 1), 300000);
+  log('info', `${Math.round(delay / 1000)}s 后重启 AFK（第 ${state.afkRestartAttempts} 次）`);
+
+  state.afkRestartTimer = setTimeout(async () => {
+    const ok = await startAfk();
+    if (ok) {
+      state.afkRestartAttempts = 0;
+      log('success', 'AFK 重启成功');
+      state.afkRestartTimer = null;
+    } else {
+      scheduleAfkRestart(10000);
+    }
+  }, delay);
+}
+
+function stopAfk() {
+  if (state.afkTimer) { clearInterval(state.afkTimer); state.afkTimer = null; }
+  if (!state.afkRunning) return;
+  state.afkRunning = false;
+  request('POST', `/api/tenants/${state.tenantId}/rewards/afk/stop`, {}).catch(() => { });
+  log('info', 'AFK 已停止');
+}
+
+// ---------------- 主流程 ----------------
+// 返回 { needChallenge:true } 表示需要用户输入验证码
+async function bootstrap(identifier, password) {
+  const res = await login(identifier, password);
+  if (res?.needChallenge) return { needChallenge: true };
+  await startServices();
+  return { ok: true };
+}
+
+// 登录成功后启动签到与挂机
+async function startServices() {
+  await refreshRewards();
+  await tryClaim();
+
+  const ok = await startAfk();
+  if (!ok) {
+    log('warn', '首次 AFK 启动失败，60s 后重试');
+    scheduleAfkRestart(60000);
+  }
+
+  startScheduler();
+}
+
+// 调度器：每分钟检查一次，到点签到 + AFK 维护
+function startScheduler() {
+  if (state.claimTimer) clearInterval(state.claimTimer);
+
+  state.claimTimer = setInterval(async () => {
+    try {
+      // 清理过期网页会话
+      for (const [sid, s] of webSessions) {
+        if (Date.now() - s.createdAt > CONFIG.sessionTtlMs) webSessions.delete(sid);
+      }
+
+      // ① 定时签到：到达当天随机时刻且今天还没签
+      if (settings.autoClaim) {
+        const now = new Date();
+        const todayKey = now.toISOString().slice(0, 10);
+        const nowMinutes = now.getHours() * 60 + now.getMinutes();
+        const target = getTodayClaimTime(todayKey);
+
+        if (nowMinutes >= target.totalMinutes && state.lastAutoClaimDay !== todayKey) {
+          const rw = await refreshRewards();
+          if (rw?.daily?.canClaim) {
+            const hourStr = String(Math.floor(target.totalMinutes / 60)).padStart(2, '0');
+            const minStr = String(target.totalMinutes % 60).padStart(2, '0');
+            log('info', `到达今日签到时刻 ${hourStr}:${minStr}（基准 ${String(settings.claimHour).padStart(2,'0')}:${String(settings.claimMinute).padStart(2,'0')}，波动 ${target.delta >= 0 ? '+' : ''}${target.delta} 分）`);
+            const res = await tryClaim();
+            if (res?.ok) state.lastAutoClaimDay = todayKey;
+          } else if (rw) {
+            state.lastAutoClaimDay = todayKey;
+            log('info', `今日已签到（连签 ${rw.daily?.currentStreak} 天）`);
+          }
+        }
+      }
+
+      // ② AFK 维护
+      if (!state.afkRunning && state.afkStoppedByCap) {
+        const rw = await refreshRewards();
+        const afk = rw?.afk;
+        if (afk) {
+          const earned = afk.earnedTodayCents ?? 0;
+          const cap = afk.dailyCapCents ?? 0;
+          const utcDate = new Date().toISOString().slice(0, 10);
+          if (earned < cap) {
+            log('success', `服务端已重置(UTC ${utcDate})，重启 AFK`);
+            state.afkStoppedByCap = false;
+            state.afkCapReachedAt = null;
+            state.lastAutoClaimDay = null;
+            if (settings.autoAfk) await startAfk();
+          } else {
+            log('info', `仍在同一 UTC 日(${utcDate})，继续等待`);
+          }
+        }
+      } else if (!state.afkRunning && !state.afkStoppedByCap && state.tenantId && !state.afkRestartTimer) {
+        if (settings.autoAfk) {
+          log('info', 'AFK 未运行，安排恢复');
+          scheduleAfkRestart(15000);
+        }
+      }
+    } catch (e) {
+      log('error', `调度异常: ${e.message}`);
+    }
+  }, 60 * 1000);   // 每分钟检查一次
+}
+
+// ---------------- 页面 ----------------
+const LOGIN_HTML = `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Altare 登录</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0f1117;color:#e4e6eb;
+display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
+.box{background:#1a1d26;border:1px solid #252932;border-radius:12px;padding:32px;width:100%;max-width:380px}
+h1{font-size:19px;margin-bottom:6px;font-weight:600}
+p.sub{color:#8b8f9a;font-size:13px;margin-bottom:24px}
+label{display:block;font-size:12px;color:#8b8f9a;margin-bottom:6px;font-weight:500}
+input{width:100%;background:#0e1117;border:1px solid #2a2f3a;border-radius:6px;padding:10px 12px;
+color:#e4e6eb;font-size:14px;margin-bottom:16px;outline:none}
+input:focus{border-color:#2563eb}
+button{width:100%;background:#2563eb;color:#fff;border:0;padding:11px;border-radius:6px;
+font-size:14px;font-weight:500;cursor:pointer}
+button:hover{background:#1d4ed8}
+button:disabled{background:#374151;cursor:not-allowed}
+.err{color:#f87171;font-size:13px;margin-top:14px;min-height:18px}
+.hint{color:#6b7280;font-size:12px;margin-top:18px;line-height:1.6}
+</style></head>
+<body>
+<div class="box">
+  <h1>Altare 面板登录</h1>
+  <p class="sub">凭据仅保存在本地容器内，不会外传</p>
+  <form id="f">
+    <label>账号 / 邮箱</label>
+    <input id="id" autocomplete="username" required>
+    <label>密码</label>
+    <input id="pw" type="password" autocomplete="current-password" required>
+    <button type="submit" id="btn">登录并启动挂机</button>
+  </form>
+
+  <div id="chBox" style="display:none;margin-top:20px;padding-top:20px;border-top:1px solid #252932">
+    <label>验证码</label>
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="请输入验证码">
+    <button id="cbtn" onclick="submitCode()">提交验证码</button>
+    <button id="rbtn" onclick="resend()" style="background:#374151;margin-top:8px">重新发送</button>
+  </div>
+
+  <div class="err" id="err"></div>
+  <div class="hint">登录后会自动：每日签到 + AFK 挂机 + 达上限自动停止 + 次日自动恢复</div>
+</div>
+<script>
+let needCode = false;
+
+document.getElementById('f').onsubmit = async (e) => {
+  e.preventDefault();
+  const btn = document.getElementById('btn'), err = document.getElementById('err');
+  btn.disabled = true; btn.textContent = '登录中...'; err.textContent = '';
+  try {
+    const r = await fetch('/api/login', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        identifier: document.getElementById('id').value.trim(),
+        password: document.getElementById('pw').value
+      })
+    });
+    const d = await r.json();
+    if (d.ok) { location.href = '/'; return; }
+    if (d.needChallenge) {
+      needCode = true;
+      document.getElementById('chBox').style.display = 'block';
+      document.getElementById('code').focus();
+      err.textContent = '该账号需要验证码，请查收邮箱或短信后输入';
+      btn.classList.remove('sel');
+      btn.disabled = true; btn.textContent = '等待验证码';
+      btn.style.opacity = '0.5';
+      return;
+    }
+    err.textContent = d.error || '登录失败';
+  } catch(e) {
+    err.textContent = '请求失败: ' + e.message;
+  }
+  btn.disabled = false; btn.textContent = '登录并启动挂机';
+};
+
+async function submitCode(){
+  const err = document.getElementById('err');
+  const code = document.getElementById('code').value.trim();
+  if(!code){ err.textContent = '请输入验证码'; return; }
+  const b = document.getElementById('cbtn');
+  b.disabled = true; b.textContent = '校验中...'; err.textContent = '';
+  try{
+    const r = await fetch('/api/login/challenge', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ code })
+    });
+    const d = await r.json();
+    if(d.ok){ location.href = '/'; return; }
+    err.textContent = d.error || '验证码错误';
+  }catch(e){ err.textContent = '请求失败: '+e.message; }
+  b.disabled = false; b.textContent = '提交验证码';
+}
+
+async function resend(){
+  const err = document.getElementById('err');
+  err.textContent = '发送中...';
+  try{
+    const r = await fetch('/api/login/challenge/resend', {method:'POST'});
+    const d = await r.json();
+    err.textContent = d.ok ? '验证码已重新发送' : (d.error || '发送失败');
+  }catch(e){ err.textContent = '失败: '+e.message; }
+}
+</script></body></html>`;
+
+const DASH_HTML = `<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Altare 面板</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0f1117;color:#e4e6eb;padding:18px;line-height:1.5}
+.wrap{max-width:1000px;margin:0 auto}
+.head{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;flex-wrap:wrap;gap:10px}
+h1{font-size:19px;font-weight:600}
+.meta{font-size:12px;color:#6b7280;font-family:ui-monospace,monospace}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:13px;margin-bottom:18px}
+.card{background:#1a1d26;border:1px solid #252932;border-radius:10px;padding:16px}
+.card h3{font-size:11px;color:#8b8f9a;text-transform:uppercase;letter-spacing:.5px;margin-bottom:9px;font-weight:600}
+.big{font-size:26px;font-weight:700;font-family:ui-monospace,monospace}
+.green{color:#4ade80}.blue{color:#60a5fa}.amber{color:#fbbf24}.red{color:#f87171}
+.sm{font-size:11px;color:#6b7280;margin-top:5px;font-family:ui-monospace,monospace}
+.badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:600}
+.b-ok{background:#14351f;color:#4ade80}
+.b-bad{background:#351416;color:#f87171}
+.b-warn{background:#352e14;color:#fbbf24}
+.row{display:flex;gap:9px;flex-wrap:wrap;margin-bottom:16px}
+button{background:#2563eb;color:#fff;border:0;padding:8px 15px;border-radius:6px;cursor:pointer;font-size:13px}
+button.sec{background:#374151}
+.logbox{background:#0a0c10;border:1px solid #252932;border-radius:8px;padding:12px;max-height:340px;overflow-y:auto;
+font-family:ui-monospace,monospace;font-size:11.5px}
+.logline{padding:2px 0}
+.lt{color:#5a6070}
+.li{color:#60a5fa}.ls{color:#4ade80}.lw{color:#fbbf24}.le{color:#f87171}
+.bar{height:4px;background:#1e2430;border-radius:2px;margin-top:8px;overflow:hidden}
+.bar>i{display:block;height:100%;background:#22c55e;border-radius:2px;transition:width .4s}
+</style></head>
+<body><div class="wrap">
+<div class="head">
+  <div><h1>Altare 自动挂机</h1><div class="meta" id="meta">加载中...</div></div>
+  <button class="sec" onclick="logout()" style="padding:6px 12px;font-size:12px">退出</button>
+</div>
+
+<div class="grid">
+  <div class="card"><h3>钱包余额</h3><div class="big green" id="bal">-</div><div class="sm" id="balSub">-</div></div>
+  <div class="card"><h3>今日 AFK 收益</h3><div class="big blue" id="earn">-</div>
+    <div class="sm" id="capSub">-</div><div class="bar"><i id="barIn" style="width:0%"></i></div></div>
+  <div class="card"><h3>AFK 状态</h3><div class="big amber" id="afk">-</div><div class="sm" id="afkSub">-</div></div>
+  <div class="card"><h3>连续签到</h3><div class="big blue" id="streak">-</div><div class="sm" id="streakSub">-</div></div>
+</div>
+
+<div class="row">
+  <button onclick="act('claim')">立即签到</button>
+  <button onclick="act('afk/start')" class="sec">启动 AFK</button>
+  <button onclick="act('afk/stop')" class="sec">停止 AFK</button>
+  <button onclick="act('refresh')" class="sec">刷新</button>
+</div>
+<div id="msg" style="font-size:13px;color:#8b8f9a;margin-bottom:14px;min-height:18px"></div>
+
+<div class="card" style="margin-bottom:16px">
+  <h3>自动签到设置</h3>
+  <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
+    <div>
+      <label style="display:block;font-size:12px;color:#8b8f9a;margin-bottom:6px">每天签到时间</label>
+      <div style="display:flex;gap:6px;align-items:center">
+        <input id="ch" type="number" min="0" max="23" style="width:70px;background:#0e1117;border:1px solid #2a2f3a;
+          border-radius:6px;padding:8px;color:#e4e6eb;font-size:14px;text-align:center">
+        <span style="color:#6b7280">:</span>
+        <input id="cm" type="number" min="0" max="59" style="width:70px;background:#0e1117;border:1px solid #2a2f3a;
+          border-radius:6px;padding:8px;color:#e4e6eb;font-size:14px;text-align:center">
+      </div>
+    </div>
+    <div>
+      <label style="display:block;font-size:12px;color:#8b8f9a;margin-bottom:6px">随机波动</label>
+      <div style="display:flex;gap:6px;align-items:center">
+        <span style="color:#6b7280">±</span>
+        <input id="cj" type="number" min="0" max="180" style="width:70px;background:#0e1117;border:1px solid #2a2f3a;
+          border-radius:6px;padding:8px;color:#e4e6eb;font-size:14px;text-align:center">
+        <span style="color:#6b7280;font-size:12px">分钟</span>
+      </div>
+    </div>
+    <div>
+      <label style="display:block;font-size:12px;color:#8b8f9a;margin-bottom:6px">
+        <input type="checkbox" id="ac" style="vertical-align:middle"> 自动签到
+      </label>
+      <label style="display:block;font-size:12px;color:#8b8f9a">
+        <input type="checkbox" id="aa" style="vertical-align:middle"> 自动 AFK
+      </label>
+    </div>
+    <button onclick="saveSettings()">保存设置</button>
+  </div>
+  <div class="sm" id="setInfo" style="margin-top:10px"></div>
+  <div class="sm" id="todayInfo" style="margin-top:4px;color:#4ade80"></div>
+</div>
+
+<div class="card"><h3>运行日志</h3><div class="logbox" id="logs"></div></div>
+</div>
+<script>
+const m = (c)=>(c==null?'-':'$'+(c/100).toFixed(2));
+const cls = {'info':'li','success':'ls','warn':'lw','error':'le'};
+let settingsLoaded = false;
+
+async function loadSettings(){
+  try{
+    const r = await fetch('/api/settings');
+    if(r.status===401) return;
+    const s = await r.json();
+    document.getElementById('ch').value = s.claimHour;
+    document.getElementById('cm').value = s.claimMinute;
+    document.getElementById('cj').value = s.claimJitterMinutes;
+    document.getElementById('ac').checked = s.autoClaim;
+    document.getElementById('aa').checked = s.autoAfk;
+    document.getElementById('setInfo').textContent =
+      '基准 ' + s.today.base + ' · 波动 ±' + s.claimJitterMinutes + ' 分' +
+      (s.autoClaim?'':' · 自动签到已关闭') + (s.autoAfk?'':' · 自动AFK已关闭');
+    document.getElementById('todayInfo').textContent =
+      '今日实际签到时刻：' + s.today.today + '（' + s.today.deltaText + '）';
+    settingsLoaded = true;
+  }catch(e){}
+}
+
+async function saveSettings(){
+  try{
+    const r = await fetch('/api/settings',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        claimHour: parseInt(document.getElementById('ch').value,10),
+        claimMinute: parseInt(document.getElementById('cm').value,10),
+        claimJitterMinutes: parseInt(document.getElementById('cj').value,10),
+        autoClaim: document.getElementById('ac').checked,
+        autoAfk: document.getElementById('aa').checked
+      })
+    });
+    const d = await r.json();
+    document.getElementById('msg').textContent = d.ok ? '设置已保存' : ('保存失败: '+(d.error||''));
+    loadSettings();
+  }catch(e){ document.getElementById('msg').textContent = '保存失败: '+e.message; }
+}
+
+async function load(){
+  try{
+    const r = await fetch('/api/status');
+    if(r.status===401){ location.href='/login'; return; }
+    const d = await r.json();
+    const rw = d.rewards || {};
+    document.getElementById('meta').textContent =
+      (d.user?d.user.tag:'') + ' · ' + (d.tenantId||'').slice(0,8) + ' · 运行 ' + d.uptime +
+      (d.heartbeatCount?(' · 心跳'+d.heartbeatCount):'');
+
+    if(d.wallet!=null){
+      document.getElementById('bal').textContent = m(d.wallet.balanceCents);
+      document.getElementById('balSub').textContent = d.wallet.balanceCents+' 分 ('+(d.wallet.balanceCents/250).toFixed(0)+' bolts)';
+    }
+    if(rw.afk){
+      const e = rw.afk.earnedTodayCents||0, c = rw.afk.dailyCapCents||1;
+      document.getElementById('earn').textContent = m(e);
+      document.getElementById('capSub').textContent = '上限 '+m(c)+' · 剩余 '+m(c-e)+' · '+rw.afk.estimatedPerMinuteCents+'分/分';
+      document.getElementById('barIn').style.width = Math.min(100,(e/c*100))+'%';
+    }
+    document.getElementById('afk').innerHTML = d.afkRunning
+      ? '<span class="badge b-ok">运行中</span>'
+      : (d.afkStoppedByCap ? '<span class="badge b-warn">已达上限</span>' : '<span class="badge b-bad">已停止</span>');
+    document.getElementById('afkSub').textContent = d.afkRunning && d.lastHeartbeat
+      ? '最后心跳 ' + new Date(d.lastHeartbeat).toLocaleTimeString('zh-CN')
+      : (d.afkStoppedByCap ? '等待次日服务端归零' : '未运行');
+
+    if(rw.daily){
+      document.getElementById('streak').textContent = rw.daily.currentStreak + ' 天';
+      document.getElementById('streakSub').innerHTML = rw.daily.canClaim
+        ? '<span class="badge b-ok">可签到</span> +'+m(rw.daily.totalRewardCents)
+        : '<span class="badge b-warn">已签到</span> 明日 +'+m(rw.daily.totalRewardCents);
+    }
+
+    let lh='';
+    for(const l of (d.logs||[]).slice(0,70)){
+      lh += '<div class="logline"><span class="lt">'+l.t.slice(11,19)+'</span> <span class="'+(cls[l.level]||'')+'">['+l.level+']</span> '+l.msg+'</div>';
+    }
+    document.getElementById('logs').innerHTML = lh;
+
+    if(!settingsLoaded) loadSettings();
+  }catch(e){ document.getElementById('meta').textContent='连接失败: '+e.message; }
+}
+async function act(a){
+  const el=document.getElementById('msg'); el.textContent='执行中...';
+  try{
+    const r=await fetch('/api/action/'+a,{method:'POST'});
+    const d=await r.json();
+    el.textContent=d.message||'完成'; load();
+  }catch(e){ el.textContent='失败: '+e.message; }
+}
+async function logout(){
+  await fetch('/api/logout',{method:'POST'});
+  location.href='/login';
+}
+load(); setInterval(load,5000);
+</script></body></html>`;
+
+// ---------------- HTTP 服务 ----------------
+function readBody(req) {
+  return new Promise((resolve) => {
+    let b = '';
+    req.on('data', (c) => (b += c));
+    req.on('end', () => {
+      try { resolve(JSON.parse(b || '{}')); } catch { resolve({}); }
+    });
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = req.url.split('?')[0];
+
+  // 登录页
+  if (url === '/login') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(LOGIN_HTML);
+  }
+
+  // 登录接口
+  if (url === '/api/login' && req.method === 'POST') {
+    const body = await readBody(req);
+    try {
+      const res1 = await bootstrap(body.identifier, body.password);
+
+      if (res1?.needChallenge) {
+        // 需要验证码：先保存账号密码，等用户提交 code
+        saveJson(CRED_FILE, {
+          identifier: body.identifier,
+          password: body.password,
+          savedAt: new Date().toISOString(),
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          ok: false,
+          needChallenge: true,
+          challengeId: state.pendingChallenge?.challengeId ?? null,
+          error: '需要验证码，请输入验证码完成登录',
+        }));
+      }
+
+      saveJson(CRED_FILE, {
+        identifier: body.identifier,
+        password: body.password,
+        savedAt: new Date().toISOString(),
+      });
+      const sid = newWebSession();
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Set-Cookie': `sid=${sid}; Path=/; HttpOnly; Max-Age=${Math.floor(CONFIG.sessionTtlMs / 1000)}; SameSite=Lax`,
+      });
+      return res.end(JSON.stringify({ ok: true }));
+    } catch (e) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+  }
+
+  // 提交验证码
+  if (url === '/api/login/challenge' && req.method === 'POST') {
+    const body = await readBody(req);
+    try {
+      await submitChallenge(String(body.code || '').trim());
+      await startServices();
+      const sid = newWebSession();
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Set-Cookie': `sid=${sid}; Path=/; HttpOnly; Max-Age=${Math.floor(CONFIG.sessionTtlMs / 1000)}; SameSite=Lax`,
+      });
+      return res.end(JSON.stringify({ ok: true }));
+    } catch (e) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+  }
+
+  // 重发验证码
+  if (url === '/api/login/challenge/resend' && req.method === 'POST') {
+    try {
+      await resendChallenge();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true }));
+    } catch (e) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+  }
+
+  // 设置读写
+  if (url === '/api/settings') {
+    if (!checkWebSession(req)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'unauthorized' }));
+    }
+    if (req.method === 'POST') {
+      const body = await readBody(req);
+      settings = {
+        ...settings,
+        claimHour: Math.max(0, Math.min(23, parseInt(body.claimHour ?? settings.claimHour, 10) || 0)),
+        claimMinute: Math.max(0, Math.min(59, parseInt(body.claimMinute ?? settings.claimMinute, 10) || 0)),
+        claimJitterMinutes: Math.max(0, Math.min(180, parseInt(body.claimJitterMinutes ?? settings.claimJitterMinutes, 10) || 0)),
+        autoClaim: !!body.autoClaim,
+        autoAfk: !!body.autoAfk,
+      };
+      saveSettings(settings);
+      const d = describeClaimTime();
+      log('info', `设置已保存：基准 ${d.base}（波动 ±${settings.claimJitterMinutes} 分）→ 今日 ${d.today}，自动签到=${settings.autoClaim}，自动AFK=${settings.autoAfk}`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, settings, today: d }));
+    }
+    const d = describeClaimTime();
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ...settings, today: d }));
+  }
+
+  if (url === '/api/logout' && req.method === 'POST') {
+    const cookie = req.headers.cookie || '';
+    const m2 = cookie.match(/sid=([a-f0-9]+)/);
+    if (m2) webSessions.delete(m2[1]);
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'sid=; Path=/; Max-Age=0' });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+
+  // 需要登录的接口
+  if (url === '/' || url === '/index.html') {
+    if (!checkWebSession(req)) {
+      res.writeHead(302, { Location: '/login' });
+      return res.end();
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    return res.end(DASH_HTML);
+  }
+
+  if (url === '/api/status') {
+    if (!checkWebSession(req)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'unauthorized' }));
+    }
+
+    let wallet = null;
+    try {
+      const w = await request('GET', `/api/tenants/${state.tenantId}/wallet`);
+      if (w.status === 200) wallet = w.body;
+    } catch { }
+
+    const up = Date.now() - new Date(state.startedAt).getTime();
+    const h = Math.floor(up / 3600000), mn = Math.floor((up % 3600000) / 60000);
+
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    return res.end(JSON.stringify({
+      user: state.user, tenantId: state.tenantId,
+      rewards: state.rewards, wallet,
+      afkRunning: state.afkRunning,
+      afkStoppedByCap: state.afkStoppedByCap,
+      heartbeatCount: state.heartbeatCount,
+      lastHeartbeat: state.lastHeartbeat,
+      uptime: `${h}h${mn}m`,
+      logs: state.logs.slice(0, 80),
+    }));
+  }
+
+  if (url.startsWith('/api/action/')) {
+    if (!checkWebSession(req)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ message: '请先登录' }));
+    }
+    const action = url.replace('/api/action/', '');
+    let message = '';
+    try {
+      if (action === 'claim') { await tryClaim(); message = '签到检查完成'; }
+      else if (action === 'afk/start') {
+        stopAfk();
+        await new Promise((r) => setTimeout(r, 800));
+        const ok = await startAfk();
+        message = ok ? 'AFK 已启动' : '启动失败（可能被限流），见日志';
+      }
+      else if (action === 'afk/stop') { stopAfk(); message = 'AFK 已停止'; }
+      else if (action === 'refresh') {
+        await refreshRewards();
+        message = '已刷新';
+      }
+      else message = '未知操作';
+    } catch (e) { message = '错误: ' + e.message; }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ message }));
+  }
+
+  res.writeHead(404);
+  res.end('Not Found');
+});
+
+// ---------------- 启动 ----------------
+(async () => {
+  server.listen(CONFIG.port, '0.0.0.0', () => {
+    log('success', `面板已启动 http://0.0.0.0:${CONFIG.port}`);
+  });
+
+  // 有已保存凭据则自动登录（免手动）
+  const cred = loadJson(CRED_FILE, null);
+  if (cred?.identifier && cred?.password) {
+    log('info', '发现已保存凭据，自动登录');
+    try {
+      await bootstrap(cred.identifier, cred.password);
+      log('success', '自动登录完成，挂机已启动');
+    } catch (e) {
+      log('error', `自动登录失败: ${e.message}（请打开网页手动登录）`);
+    }
+  } else {
+    log('info', '未找到凭据，请打开网页登录');
+  }
+})();
+
+process.on('SIGTERM', () => { stopAfk(); process.exit(0); });
+process.on('SIGINT', () => { stopAfk(); process.exit(0); });
