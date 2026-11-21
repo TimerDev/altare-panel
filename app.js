@@ -660,11 +660,45 @@ font-family:ui-monospace,monospace;font-size:11.5px}
 .li{color:#60a5fa}.ls{color:#4ade80}.lw{color:#fbbf24}.le{color:#f87171}
 .bar{height:4px;background:#1e2430;border-radius:2px;margin-top:8px;overflow:hidden}
 .bar>i{display:block;height:100%;background:#22c55e;border-radius:2px;transition:width .4s}
+input.field{width:100%;background:#0e1117;border:1px solid #2a2f3a;border-radius:6px;padding:9px 11px;
+color:#e4e6eb;font-size:13px;margin-bottom:10px;outline:none}
+input.field:focus{border-color:#2563eb}
 </style></head>
 <body><div class="wrap">
 <div class="head">
   <div><h1>Altare 自动挂机</h1><div class="meta" id="meta">加载中...</div></div>
   <button class="sec" onclick="logout()" style="padding:6px 12px;font-size:12px">退出</button>
+</div>
+
+<!-- Altare 账号登录 -->
+<div class="card" id="altareBox" style="margin-bottom:16px">
+  <h3>Altare 账号</h3>
+
+  <!-- 未登录：显示表单 -->
+  <div id="altareForm">
+    <div style="font-size:13px;color:#fbbf24;margin-bottom:12px" id="altareHint">未连接 Altare 账号</div>
+    <label style="display:block;font-size:12px;color:#8b8f9a;margin-bottom:6px">账号 / 邮箱</label>
+    <input class="field" id="aid" autocomplete="username" placeholder="Altare 用户名或邮箱">
+    <label style="display:block;font-size:12px;color:#8b8f9a;margin-bottom:6px">密码</label>
+    <input class="field" id="apw" type="password" autocomplete="current-password" placeholder="Altare 密码">
+    <button onclick="altareLogin()" id="abtn">连接并启动挂机</button>
+    <div id="aerr" style="color:#f87171;font-size:13px;margin-top:10px;min-height:18px"></div>
+
+    <!-- 验证码（按需显示） -->
+    <div id="chBox" style="display:none;margin-top:14px;padding-top:14px;border-top:1px solid #252932">
+      <label style="display:block;font-size:12px;color:#fbbf24;margin-bottom:6px">需要验证码</label>
+      <input class="field" id="acode" inputmode="numeric" autocomplete="one-time-code" placeholder="请输入验证码">
+      <button onclick="submitCode()" id="cbtn">提交验证码</button>
+      <button class="sec" onclick="resendCode()" style="margin-top:8px">重新发送</button>
+    </div>
+  </div>
+
+  <!-- 已登录：显示状态 -->
+  <div id="altareInfo" style="display:none">
+    <div style="font-size:14px;color:#4ade80;margin-bottom:8px" id="altareUser">已连接</div>
+    <div class="sm" id="altareDetail"></div>
+    <button class="sec" onclick="altareRelogin()" style="margin-top:12px;font-size:12px;padding:6px 12px">重新登录</button>
+  </div>
 </div>
 
 <div class="grid">
@@ -773,6 +807,21 @@ async function load(){
       (d.user?d.user.tag:'') + ' · ' + (d.tenantId||'').slice(0,8) + ' · 运行 ' + d.uptime +
       (d.heartbeatCount?(' · 心跳'+d.heartbeatCount):'');
 
+    // ---- Altare 账号区域切换 ----
+    const connected = !!(d.user && d.tenantId);
+    document.getElementById('altareForm').style.display = connected ? 'none' : 'block';
+    document.getElementById('altareInfo').style.display = connected ? 'block' : 'none';
+    if(connected){
+      document.getElementById('altareUser').textContent =
+        '已连接：' + (d.user.tag || d.user.username || '');
+      document.getElementById('altareDetail').textContent =
+        (d.user.email || '') + ' · 邮箱验证=' + (d.user.emailVerified ? '是' : '否') +
+        ' · tenant ' + (d.tenantId||'').slice(0,8);
+    } else {
+      document.getElementById('altareHint').textContent =
+        d.pendingChallenge ? '等待验证码' : '未连接 Altare 账号';
+    }
+
     if(d.wallet!=null){
       document.getElementById('bal').textContent = m(d.wallet.balanceCents);
       document.getElementById('balSub').textContent = d.wallet.balanceCents+' 分 ('+(d.wallet.balanceCents/250).toFixed(0)+' bolts)';
@@ -818,6 +867,79 @@ async function logout(){
   await fetch('/api/logout',{method:'POST'});
   location.href='/login';
 }
+
+// ---------- Altare 账号登录 ----------
+async function altareLogin(){
+  const btn=document.getElementById('abtn'), err=document.getElementById('aerr');
+  const id=document.getElementById('aid').value.trim();
+  const pw=document.getElementById('apw').value;
+  if(!id||!pw){ err.textContent='请填写账号和密码'; return; }
+  btn.disabled=true; btn.textContent='连接中...'; err.textContent='';
+  try{
+    const r=await fetch('/api/login',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({identifier:id, password:pw})
+    });
+    const d=await r.json();
+    if(d.ok){
+      err.textContent='';
+      document.getElementById('apw').value='';
+      setTimeout(load, 1500);
+      return;
+    }
+    if(d.needChallenge){
+      document.getElementById('chBox').style.display='block';
+      document.getElementById('acode').focus();
+      err.textContent='该账号需要验证码，请查收邮箱/短信';
+      btn.textContent='等待验证码'; btn.style.opacity='0.5';
+      return;
+    }
+    err.textContent=d.error||'登录失败';
+  }catch(e){ err.textContent='请求失败: '+e.message; }
+  btn.disabled=false; btn.textContent='连接并启动挂机'; btn.style.opacity='1';
+}
+
+async function submitCode(){
+  const btn=document.getElementById('cbtn'), err=document.getElementById('aerr');
+  const code=document.getElementById('acode').value.trim();
+  if(!code){ err.textContent='请输入验证码'; return; }
+  btn.disabled=true; btn.textContent='校验中...'; err.textContent='';
+  try{
+    const r=await fetch('/api/login/challenge',{
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({code})
+    });
+    const d=await r.json();
+    if(d.ok){
+      document.getElementById('chBox').style.display='none';
+      document.getElementById('acode').value='';
+      setTimeout(load, 1500);
+      return;
+    }
+    err.textContent=d.error||'验证码错误';
+  }catch(e){ err.textContent='请求失败: '+e.message; }
+  btn.disabled=false; btn.textContent='提交验证码';
+}
+
+async function resendCode(){
+  const err=document.getElementById('aerr');
+  err.textContent='发送中...';
+  try{
+    const r=await fetch('/api/login/challenge/resend',{method:'POST'});
+    const d=await r.json();
+    err.textContent=d.ok?'验证码已重新发送':(d.error||'发送失败');
+  }catch(e){ err.textContent='失败: '+e.message; }
+}
+
+async function altareRelogin(){
+  // 清掉本地凭据，回到未登录状态
+  if(!confirm('清除已保存的 Altare 账号，重新输入？')) return;
+  try{
+    await fetch('/api/action/forget-cred',{method:'POST'});
+    location.reload();
+  }catch(e){ alert('失败: '+e.message); }
+}
+
 load(); setInterval(load,5000);
 </script></body></html>`;
 
@@ -926,6 +1048,21 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // 清除已保存的 Altare 凭据
+  if (url === '/api/action/forget-cred' && req.method === 'POST') {
+    try { fs.unlinkSync(CRED_FILE); } catch { }
+    stopAfk();
+    state.token = null;
+    state.user = null;
+    state.tenantId = null;
+    state.rewards = null;
+    state.pendingChallenge = null;
+    state.lastAutoClaimDay = null;
+    log('info', '已清除 Altare 凭据，请重新登录');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+
   // 设置读写
   if (url === '/api/settings') {
     if (req.method === 'POST') {
@@ -1003,6 +1140,7 @@ const server = http.createServer(async (req, res) => {
       lastHeartbeat: state.lastHeartbeat,
       uptime: `${h}h${mn}m`,
       panelAuthEnabled: panelAuth.enabled,
+      pendingChallenge: !!state.pendingChallenge,
       logs: state.logs.slice(0, 80),
     }));
   }
