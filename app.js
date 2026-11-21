@@ -294,12 +294,13 @@ async function login(identifier, password) {
       return { needChallenge: true };
     }
 
-    // 限流重试
+    // 限流重试：固定 2 秒，最多 6 次（共 10s，比指数退避快得多）
     if (r.status === 429 || r.body?.code === 'TRAFFIC_BUSY') {
-      const wait = Math.min(5 * (i + 1), 30);
-      log('warn', `服务繁忙(429)，${wait}s 后重试 (${i + 1}/6)`);
-      await new Promise((res) => setTimeout(res, wait * 1000));
-      continue;
+      if (i < 5) {
+        log('warn', `服务繁忙(429)，2s 后重试 (${i + 1}/6)`);
+        await new Promise((res) => setTimeout(res, 2000));
+        continue;
+      }
     }
     break;
   }
@@ -318,7 +319,9 @@ async function login(identifier, password) {
   state.lastLoginAt = new Date().toISOString();
   state.pendingChallenge = null;
   log('info', '登录成功');
-  await afterLogin();
+
+  // 后台异步获取用户信息（不阻塞启动）
+  afterLogin().catch((e) => log('warn', `获取账号信息失败: ${e.message}`));
   return { ok: true };
 }
 
@@ -335,8 +338,10 @@ async function afterLogin() {
     const tenants = await request('GET', '/api/tenants');
     t = tenants.body?.items?.[0];
     if (t) break;
-    log('warn', `取 tenant 失败(${tenants.status})，重试 ${i + 1}/5`);
-    await new Promise((r2) => setTimeout(r2, 2000 * (i + 1)));
+    if (i < 4) {
+      log('warn', `取 tenant 失败(${tenants.status})，2s 后重试 ${i + 1}/5`);
+      await new Promise((r2) => setTimeout(r2, 2000));
+    }
   }
   if (!t) throw new Error('找不到 tenant（可能被限流）');
   state.tenantId = t.id;
@@ -348,6 +353,9 @@ async function afterLogin() {
     tenantId: state.tenantId,
     lastLoginAt: state.lastLoginAt,
   });
+
+  // tenant 就绪后立刻启动服务（签到 + 挂机 + 调度器）
+  await startServices();
 }
 
 // ---------------- 签到 ----------------
@@ -537,14 +545,20 @@ function stopAfk() {
 async function bootstrap(identifier, password) {
   const res = await login(identifier, password);
   if (res?.needChallenge) return { needChallenge: true };
-  await startServices();
+  // startServices 由 afterLogin（异步）触发，不阻塞登录响应
   return { ok: true };
 }
 
 // 登录成功后启动签到与挂机
 async function startServices() {
-  await refreshRewards();
-  await tryClaim();
+  // 只拉一次奖励状态，tryClaim 复用（避免启动时多次请求撞限流）
+  const rw = await refreshRewards();
+
+  if (rw?.daily?.canClaim) {
+    await tryClaim();
+  } else if (rw) {
+    log('info', `今日已签到（连签 ${rw.daily?.currentStreak} 天）`);
+  }
 
   const ok = await startAfk();
   if (!ok) {
