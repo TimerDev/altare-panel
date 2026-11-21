@@ -888,9 +888,22 @@ async function load(){
     document.getElementById('afk').innerHTML = d.afkRunning
       ? '<span class="badge b-ok">运行中</span>'
       : (d.afkStoppedByCap ? '<span class="badge b-warn">已达上限</span>' : '<span class="badge b-bad">已停止</span>');
-    document.getElementById('afkSub').textContent = d.afkRunning && d.lastHeartbeat
-      ? '最后心跳 ' + new Date(d.lastHeartbeat).toLocaleTimeString('zh-CN')
-      : (d.afkStoppedByCap ? '等待次日服务端归零' : '未运行');
+
+    // 副标题必须与主状态一致：运行中就只说心跳情况，不能出现"未运行"
+    let afkSub;
+    if (d.afkRunning) {
+      afkSub = d.lastHeartbeat
+        ? ('最后心跳 ' + new Date(d.lastHeartbeat).toLocaleTimeString('zh-CN')
+           + (d.heartbeatCount ? ('（共 ' + d.heartbeatCount + ' 次）') : ''))
+        : '等待首次心跳…';
+    } else if (d.afkStoppedByCap) {
+      afkSub = '等待次日服务端归零';
+    } else if (d.loggingIn) {
+      afkSub = '正在连接…';
+    } else {
+      afkSub = '未运行';
+    }
+    document.getElementById('afkSub').textContent = afkSub;
 
     if(rw.daily){
       document.getElementById('streak').textContent = rw.daily.currentStreak + ' 天';
