@@ -333,10 +333,27 @@ async function login(identifier, password) {
 
 // 登录成功后的公共收尾
 async function afterLogin() {
-  const me = await request('GET', '/api/auth/me');
-  if (me.body?.user) {
-    state.user = me.body.user;
-    log('info', `账号: ${state.user.tag} · 邮箱验证=${state.user.emailVerified}`);
+  // 用户信息：带回退，失败不影响后续（tenant 才是关键）
+  for (let i = 0; i < 3; i++) {
+    const me = await request('GET', '/api/auth/me');
+    if (me.status === 200 && me.body?.user) {
+      state.user = me.body.user;
+      log('info', `账号: ${state.user.username || state.user.tag} · 邮箱验证=${state.user.emailVerified}`);
+      break;
+    }
+    if (i < 2) {
+      log('warn', `获取账号信息失败(${me.status})，2s 后重试 ${i + 1}/3`);
+      await new Promise((r) => setTimeout(r, 2000));
+    } else {
+      // 三次都失败：用已知信息兜底，避免界面显示空白
+      state.user = state.user || {
+        username: state.pendingIdentifier || '',
+        tag: state.pendingIdentifier || '',
+        email: '',
+        emailVerified: null,
+      };
+      log('warn', '账号信息获取失败，使用登录名兜底');
+    }
   }
 
   let t = null;
@@ -821,11 +838,15 @@ async function load(){
     document.getElementById('altareForm').style.display = connected ? 'none' : 'block';
     document.getElementById('altareInfo').style.display = connected ? 'block' : 'none';
     if(connected){
-      document.getElementById('altareUser').textContent =
-        '已连接：' + (d.user.tag || d.user.username || '');
-      document.getElementById('altareDetail').textContent =
-        (d.user.email || '') + ' · 邮箱验证=' + (d.user.emailVerified ? '是' : '否') +
-        ' · tenant ' + (d.tenantId||'').slice(0,8);
+      // 优先显示 username（纯账号名），后面小字补充 tag
+      const uname = d.user.username || d.user.tag || '';
+      document.getElementById('altareUser').textContent = '已连接：' + uname;
+      const parts = [];
+      if(d.user.email) parts.push(d.user.email);
+      parts.push('邮箱验证=' + (d.user.emailVerified ? '是' : '否'));
+      if(d.user.tag && d.user.tag !== uname) parts.push('标签 ' + d.user.tag);
+      parts.push('tenant ' + (d.tenantId||'').slice(0,8));
+      document.getElementById('altareDetail').textContent = parts.join(' · ');
     } else if(d.pendingChallenge){
       document.getElementById('altareHint').textContent = '等待验证码';
     } else if(!d.loggingIn){
