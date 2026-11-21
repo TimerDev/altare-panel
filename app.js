@@ -333,7 +333,8 @@ async function login(identifier, password) {
 
 // 登录成功后的公共收尾
 async function afterLogin() {
-  // 用户信息：带回退，失败不影响后续（tenant 才是关键）
+  // 用户信息只用于「展示」，失败不影响连接状态判定
+  // 连接状态由 token + tenantId 决定（见 /api/status 的 connected 字段）
   for (let i = 0; i < 3; i++) {
     const me = await request('GET', '/api/auth/me');
     if (me.status === 200 && me.body?.user) {
@@ -345,14 +346,8 @@ async function afterLogin() {
       log('warn', `获取账号信息失败(${me.status})，2s 后重试 ${i + 1}/3`);
       await new Promise((r) => setTimeout(r, 2000));
     } else {
-      // 三次都失败：用已知信息兜底，避免界面显示空白
-      state.user = state.user || {
-        username: state.pendingIdentifier || '',
-        tag: state.pendingIdentifier || '',
-        email: '',
-        emailVerified: null,
-      };
-      log('warn', '账号信息获取失败，使用登录名兜底');
+      // 不伪造 user！保持 null，前端会显示"账号信息暂不可用"
+      log('warn', '账号信息获取失败（不影响连接状态，稍后自动重试）');
     }
   }
 
@@ -623,7 +618,16 @@ function startScheduler() {
         }
       }
 
-      // ② AFK 维护
+      // ② user 信息缺失时补拉（不影响 connected 状态，只影响展示）
+      if (state.token && state.tenantId && !state.user) {
+        const me = await request('GET', '/api/auth/me');
+        if (me.status === 200 && me.body?.user) {
+          state.user = me.body.user;
+          log('info', `账号信息已补全: ${state.user.username || state.user.tag}`);
+        }
+      }
+
+      // ③ AFK 维护
       if (!state.afkRunning && state.afkStoppedByCap) {
         const rw = await refreshRewards();
         const afk = rw?.afk;
@@ -834,17 +838,27 @@ async function load(){
       (d.heartbeatCount?(' · 心跳'+d.heartbeatCount):'');
 
     // ---- Altare 账号区域切换 ----
-    const connected = !!(d.user && d.tenantId);
+    // 连接状态由后端判定（token + tenantId），不依赖 user 是否存在
+    const connected = !!d.connected;
     document.getElementById('altareForm').style.display = connected ? 'none' : 'block';
     document.getElementById('altareInfo').style.display = connected ? 'block' : 'none';
+
     if(connected){
-      // 优先显示 username（纯账号名），后面小字补充 tag
-      const uname = d.user.username || d.user.tag || '';
+      const u = d.user;
+      // user 缺失时明确告知，而不是伪造或留空
+      const uname = u ? (u.username || u.tag || '(未知)') : '(账号信息暂不可用)';
       document.getElementById('altareUser').textContent = '已连接：' + uname;
+
       const parts = [];
-      if(d.user.email) parts.push(d.user.email);
-      parts.push('邮箱验证=' + (d.user.emailVerified ? '是' : '否'));
-      if(d.user.tag && d.user.tag !== uname) parts.push('标签 ' + d.user.tag);
+      if(u){
+        if(u.email) parts.push(u.email);
+        if(u.emailVerified !== null && u.emailVerified !== undefined) {
+          parts.push('邮箱验证=' + (u.emailVerified ? '是' : '否'));
+        }
+        if(u.tag && u.tag !== u.username) parts.push('标签 ' + u.tag);
+      } else {
+        parts.push('账号详情稍后自动刷新');
+      }
       parts.push('tenant ' + (d.tenantId||'').slice(0,8));
       document.getElementById('altareDetail').textContent = parts.join(' · ');
     } else if(d.pendingChallenge){
@@ -952,18 +966,17 @@ async function altareLogin(){
   btn.disabled=false; btn.textContent='连接并启动挂机'; btn.style.opacity='1';
 }
 
-// 轮询 status 直到 user 与 tenantId 就绪（登录后数据是异步填充的）
+// 轮询 status 直到真正连上（后端 connected = token + tenantId 都就绪）
 async function waitForConnected(maxSeconds){
   for(let i=0;i<maxSeconds;i++){
     try{
       const r=await fetch('/api/status');
       if(r.ok){
         const d=await r.json();
-        if(d.user && d.tenantId){
+        if(d.connected){
           document.getElementById('altareHint').textContent='';
           return true;
         }
-        // 持续展示倒计时，避免用户以为卡住
         const left=maxSeconds-i;
         document.getElementById('altareHint').innerHTML =
           '<span style="color:#60a5fa">正在同步账号数据… ('+left+'s)</span>';
@@ -1212,7 +1225,12 @@ const server = http.createServer(async (req, res) => {
 
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     return res.end(JSON.stringify({
-      user: state.user, tenantId: state.tenantId,
+      // connected = 真实信号：有 token 且拿到 tenantId
+      // user 只用于展示，缺失不代表未连接
+      connected: !!(state.token && state.tenantId),
+      user: state.user,           // 可能为 null（账号信息拉取失败）
+      userMissing: !state.user,   // 明确告诉前端「信息暂缺」
+      tenantId: state.tenantId,
       rewards: state.rewards,
       wallet: state.wallet || null,
       walletAge,
