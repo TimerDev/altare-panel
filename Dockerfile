@@ -8,6 +8,9 @@ RUN apk add --no-cache tzdata \
     && echo "Asia/Shanghai" > /etc/timezone
 
 COPY app.js ./app.js
+COPY panelauth.js ./panelauth.js
+COPY credstore.js ./credstore.js
+COPY loginpage.js ./loginpage.js
 COPY package.json ./package.json
 
 # 非 root 运行

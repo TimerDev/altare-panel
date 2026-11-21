@@ -16,6 +16,10 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+const { PanelAuth, sha256 } = require('./panelauth');
+const { LOGIN_HTML } = require('./loginpage');
+const credstore = require('./credstore');
+
 // ---------------- 配置 ----------------
 const CONFIG = {
   port: parseInt(process.env.PORT || '8899', 10),
@@ -113,28 +117,6 @@ function saveJson(file, obj) {
   }
 }
 
-// 页面登录会话（内存中，重启失效，需重新登录）
-const webSessions = new Map();
-
-function newWebSession() {
-  const sid = crypto.randomBytes(24).toString('hex');
-  webSessions.set(sid, { createdAt: Date.now() });
-  return sid;
-}
-
-function checkWebSession(req) {
-  const cookie = req.headers.cookie || '';
-  const m = cookie.match(/sid=([a-f0-9]+)/);
-  if (!m) return false;
-  const s = webSessions.get(m[1]);
-  if (!s) return false;
-  if (Date.now() - s.createdAt > CONFIG.sessionTtlMs) {
-    webSessions.delete(m[1]);
-    return false;
-  }
-  return true;
-}
-
 // ---------------- 运行状态 ----------------
 const state = {
   token: null,
@@ -164,6 +146,21 @@ function log(level, msg) {
   console.log(line);
   state.logs.unshift({ t: new Date().toISOString(), level, msg });
   if (state.logs.length > 300) state.logs.length = 300;
+}
+
+// ---------------- 面板登录（保护面板本身，与 Altare 账号无关）----------------
+const panelAuth = new PanelAuth(settings, {
+  info: (m) => log('info', m),
+  warn: (m) => log('warn', m),
+  error: (m) => log('error', m),
+});
+
+function reloadPanelAuth() {
+  Object.assign(panelAuth, new PanelAuth(settings, {
+    info: (m) => log('info', m),
+    warn: (m) => log('warn', m),
+    error: (m) => log('error', m),
+  }));
 }
 
 // ---------------- HTTP 客户端 ----------------
@@ -564,11 +561,6 @@ function startScheduler() {
 
   state.claimTimer = setInterval(async () => {
     try {
-      // 清理过期网页会话
-      for (const [sid, s] of webSessions) {
-        if (Date.now() - s.createdAt > CONFIG.sessionTtlMs) webSessions.delete(sid);
-      }
-
       // ① 定时签到：到达当天随机时刻且今天还没签
       if (settings.autoClaim) {
         const now = new Date();
@@ -622,112 +614,6 @@ function startScheduler() {
 }
 
 // ---------------- 页面 ----------------
-const LOGIN_HTML = `<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Altare 登录</title>
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0f1117;color:#e4e6eb;
-display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
-.box{background:#1a1d26;border:1px solid #252932;border-radius:12px;padding:32px;width:100%;max-width:380px}
-h1{font-size:19px;margin-bottom:6px;font-weight:600}
-p.sub{color:#8b8f9a;font-size:13px;margin-bottom:24px}
-label{display:block;font-size:12px;color:#8b8f9a;margin-bottom:6px;font-weight:500}
-input{width:100%;background:#0e1117;border:1px solid #2a2f3a;border-radius:6px;padding:10px 12px;
-color:#e4e6eb;font-size:14px;margin-bottom:16px;outline:none}
-input:focus{border-color:#2563eb}
-button{width:100%;background:#2563eb;color:#fff;border:0;padding:11px;border-radius:6px;
-font-size:14px;font-weight:500;cursor:pointer}
-button:hover{background:#1d4ed8}
-button:disabled{background:#374151;cursor:not-allowed}
-.err{color:#f87171;font-size:13px;margin-top:14px;min-height:18px}
-.hint{color:#6b7280;font-size:12px;margin-top:18px;line-height:1.6}
-</style></head>
-<body>
-<div class="box">
-  <h1>Altare 面板登录</h1>
-  <p class="sub">凭据仅保存在本地容器内，不会外传</p>
-  <form id="f">
-    <label>账号 / 邮箱</label>
-    <input id="id" autocomplete="username" required>
-    <label>密码</label>
-    <input id="pw" type="password" autocomplete="current-password" required>
-    <button type="submit" id="btn">登录并启动挂机</button>
-  </form>
-
-  <div id="chBox" style="display:none;margin-top:20px;padding-top:20px;border-top:1px solid #252932">
-    <label>验证码</label>
-    <input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="请输入验证码">
-    <button id="cbtn" onclick="submitCode()">提交验证码</button>
-    <button id="rbtn" onclick="resend()" style="background:#374151;margin-top:8px">重新发送</button>
-  </div>
-
-  <div class="err" id="err"></div>
-  <div class="hint">登录后会自动：每日签到 + AFK 挂机 + 达上限自动停止 + 次日自动恢复</div>
-</div>
-<script>
-let needCode = false;
-
-document.getElementById('f').onsubmit = async (e) => {
-  e.preventDefault();
-  const btn = document.getElementById('btn'), err = document.getElementById('err');
-  btn.disabled = true; btn.textContent = '登录中...'; err.textContent = '';
-  try {
-    const r = await fetch('/api/login', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({
-        identifier: document.getElementById('id').value.trim(),
-        password: document.getElementById('pw').value
-      })
-    });
-    const d = await r.json();
-    if (d.ok) { location.href = '/'; return; }
-    if (d.needChallenge) {
-      needCode = true;
-      document.getElementById('chBox').style.display = 'block';
-      document.getElementById('code').focus();
-      err.textContent = '该账号需要验证码，请查收邮箱或短信后输入';
-      btn.classList.remove('sel');
-      btn.disabled = true; btn.textContent = '等待验证码';
-      btn.style.opacity = '0.5';
-      return;
-    }
-    err.textContent = d.error || '登录失败';
-  } catch(e) {
-    err.textContent = '请求失败: ' + e.message;
-  }
-  btn.disabled = false; btn.textContent = '登录并启动挂机';
-};
-
-async function submitCode(){
-  const err = document.getElementById('err');
-  const code = document.getElementById('code').value.trim();
-  if(!code){ err.textContent = '请输入验证码'; return; }
-  const b = document.getElementById('cbtn');
-  b.disabled = true; b.textContent = '校验中...'; err.textContent = '';
-  try{
-    const r = await fetch('/api/login/challenge', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ code })
-    });
-    const d = await r.json();
-    if(d.ok){ location.href = '/'; return; }
-    err.textContent = d.error || '验证码错误';
-  }catch(e){ err.textContent = '请求失败: '+e.message; }
-  b.disabled = false; b.textContent = '提交验证码';
-}
-
-async function resend(){
-  const err = document.getElementById('err');
-  err.textContent = '发送中...';
-  try{
-    const r = await fetch('/api/login/challenge/resend', {method:'POST'});
-    const d = await r.json();
-    err.textContent = d.ok ? '验证码已重新发送' : (d.error || '发送失败');
-  }catch(e){ err.textContent = '失败: '+e.message; }
-}
-</script></body></html>`;
 
 const DASH_HTML = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
@@ -935,11 +821,35 @@ function readBody(req) {
 const server = http.createServer(async (req, res) => {
   const url = req.url.split('?')[0];
 
-  // 登录页
+  // ---------- 面板登录 ----------
   if (url === '/login') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     return res.end(LOGIN_HTML);
   }
+
+  if (url === '/api/panel/login' && req.method === 'POST') {
+    const body = await readBody(req);
+    const r = panelAuth.verifyLogin(body.user, body.password);
+    if (!r.ok) {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'cache-control': 'no-store' });
+      return res.end(JSON.stringify({ ok: false, error: r.error }));
+    }
+    log('info', `面板登录成功: ${body.user}`);
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'cache-control': 'no-store',
+      'Set-Cookie': panelAuth.issueCookie(req),
+    });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+
+  if (url === '/api/panel/logout' && req.method === 'POST') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': panelAuth.clearCookie(req) });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+
+  // ---------- 门禁：以下所有路由都需通过面板登录 ----------
+  if (!panelAuth.check(req, res)) return;
 
   // 登录接口
   if (url === '/api/login' && req.method === 'POST') {
@@ -948,8 +858,8 @@ const server = http.createServer(async (req, res) => {
       const res1 = await bootstrap(body.identifier, body.password);
 
       if (res1?.needChallenge) {
-        // 需要验证码：先保存账号密码，等用户提交 code
-        saveJson(CRED_FILE, {
+        // 需要验证码：先保存账号密码（加密），等用户提交 code
+        credstore.saveEncrypted(CRED_FILE, {
           identifier: body.identifier,
           password: body.password,
           savedAt: new Date().toISOString(),
@@ -963,16 +873,12 @@ const server = http.createServer(async (req, res) => {
         }));
       }
 
-      saveJson(CRED_FILE, {
+      credstore.saveEncrypted(CRED_FILE, {
         identifier: body.identifier,
         password: body.password,
         savedAt: new Date().toISOString(),
       });
-      const sid = newWebSession();
-      res.writeHead(200, {
-        'Content-Type': 'application/json',
-        'Set-Cookie': `sid=${sid}; Path=/; HttpOnly; Max-Age=${Math.floor(CONFIG.sessionTtlMs / 1000)}; SameSite=Lax`,
-      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true }));
     } catch (e) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -986,11 +892,7 @@ const server = http.createServer(async (req, res) => {
     try {
       await submitChallenge(String(body.code || '').trim());
       await startServices();
-      const sid = newWebSession();
-      res.writeHead(200, {
-        'Content-Type': 'application/json',
-        'Set-Cookie': `sid=${sid}; Path=/; HttpOnly; Max-Age=${Math.floor(CONFIG.sessionTtlMs / 1000)}; SameSite=Lax`,
-      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true }));
     } catch (e) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1012,10 +914,6 @@ const server = http.createServer(async (req, res) => {
 
   // 设置读写
   if (url === '/api/settings') {
-    if (!checkWebSession(req)) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ error: 'unauthorized' }));
-    }
     if (req.method === 'POST') {
       const body = await readBody(req);
       settings = {
@@ -1028,7 +926,7 @@ const server = http.createServer(async (req, res) => {
       };
       saveSettings(settings);
       const d = describeClaimTime();
-      log('info', `设置已保存：基准 ${d.base}（波动 ±${settings.claimJitterMinutes} 分）→ 今日 ${d.today}，自动签到=${settings.autoClaim}，自动AFK=${settings.autoAfk}`);
+      log('info', `设置已保存：基准 ${d.base}（波动 ±${settings.claimJitterMinutes} 分）→ 今日 ${d.today}`);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true, settings, today: d }));
     }
@@ -1037,30 +935,41 @@ const server = http.createServer(async (req, res) => {
     return res.end(JSON.stringify({ ...settings, today: d }));
   }
 
-  if (url === '/api/logout' && req.method === 'POST') {
-    const cookie = req.headers.cookie || '';
-    const m2 = cookie.match(/sid=([a-f0-9]+)/);
-    if (m2) webSessions.delete(m2[1]);
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'sid=; Path=/; Max-Age=0' });
+  // 修改面板密码
+  if (url === '/api/panel/password' && req.method === 'POST') {
+    const body = await readBody(req);
+    const cur = panelAuth.verifyLogin(panelAuth.user, String(body.current || ''));
+    if (!cur.ok) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, error: '当前密码不正确' }));
+    }
+    const np = String(body.newPassword || '');
+    if (np.length < 10) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, error: '新密码至少 10 位' }));
+    }
+    const { hashPassword } = require('./panelauth');
+    settings.panel = settings.panel || {};
+    settings.panel.pass_hash = hashPassword(np);
+    saveSettings(settings);
+    reloadPanelAuth();
+    log('info', '面板密码已更新，所有旧会话失效');
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': panelAuth.issueCookie(req) });
     return res.end(JSON.stringify({ ok: true }));
   }
 
-  // 需要登录的接口
+  if (url === '/api/logout' && req.method === 'POST') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': panelAuth.clearCookie(req) });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+
+  // 面板页面（门禁已在前面统一处理）
   if (url === '/' || url === '/index.html') {
-    if (!checkWebSession(req)) {
-      res.writeHead(302, { Location: '/login' });
-      return res.end();
-    }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end(DASH_HTML);
   }
 
   if (url === '/api/status') {
-    if (!checkWebSession(req)) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ error: 'unauthorized' }));
-    }
-
     let wallet = null;
     try {
       const w = await request('GET', `/api/tenants/${state.tenantId}/wallet`);
@@ -1079,15 +988,12 @@ const server = http.createServer(async (req, res) => {
       heartbeatCount: state.heartbeatCount,
       lastHeartbeat: state.lastHeartbeat,
       uptime: `${h}h${mn}m`,
+      panelAuthEnabled: panelAuth.enabled,
       logs: state.logs.slice(0, 80),
     }));
   }
 
   if (url.startsWith('/api/action/')) {
-    if (!checkWebSession(req)) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ message: '请先登录' }));
-    }
     const action = url.replace('/api/action/', '');
     let message = '';
     try {
@@ -1120,7 +1026,7 @@ const server = http.createServer(async (req, res) => {
   });
 
   // 有已保存凭据则自动登录（免手动）
-  const cred = loadJson(CRED_FILE, null);
+  const cred = credstore.loadEncrypted(CRED_FILE);
   if (cred?.identifier && cred?.password) {
     log('info', '发现已保存凭据，自动登录');
     try {

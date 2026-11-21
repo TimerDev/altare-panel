@@ -151,14 +151,80 @@ ports:
   - "8080:8899"
 ```
 
+## 安全设计
+
+### 面板登录
+
+面板本身有独立的账号密码，与 Altare 账号无关。
+
+```env
+ALTARE_PANEL_USER=admin
+ALTARE_PANEL_PASSWORD=你的强密码
+```
+
+**实现细节**：
+
+| 项 | 方案 |
+|---|---|
+| 密码哈希 | **scrypt**（N=16384, r=8, p=1，约 50ms/次） |
+| 会话 | HMAC-SHA256 签名 Cookie，**HttpOnly + SameSite=Strict** |
+| 有效期 | **7 天**（改密码则全部失效） |
+| HTTPS | 检测 `X-Forwarded-Proto`，自动加 `Secure` |
+| 暴力破解 | 10 分钟内失败 8 次锁定 |
+| 时序攻击 | `timingSafeEqual` 常量时间比较 |
+| API 访问 | 未认证返回 401，**不带 `WWW-Authenticate`**（避免浏览器弹窗） |
+
+**双通道认证**：
+
+```
+浏览器 → 登录页 → Cookie（7 天）
+脚本   → Authorization: Basic（每次带凭据）
+```
+
+### 凭据加密
+
+Altare 账号密码用 **AES-256-GCM** 加密存储：
+
+```env
+ALTARE_ENC_KEY=openssl rand -base64 32 的输出
+```
+
+`data/credentials.json` 内容：
+
+```json
+{
+  "v": 1,
+  "iv": "2be1c7bd...",
+  "tag": "eff03a82...",
+  "data": "34f3ee56..."
+}
+```
+
+**文件中不含任何明文。** 换密钥后解密失败，需重新登录。
+
+### 改密码
+
+面板页面底部有「修改面板密码」，或直接改 `.env` 后重启容器。
+
+### 建议
+
+| 场景 | 建议 |
+|---|---|
+| 只内网访问 | `ALTARE_PANEL_PASSWORD` 可不设，但建议设 |
+| 走 NPM/Tunnel 公网访问 | **必须设** `ALTARE_PANEL_PASSWORD` + `ALTARE_ENC_KEY` |
+| 多用户 | 不支持，单账号 |
+
+⚠️ **不要用 Basic Auth / Access List 包一层**：会破坏 `/api/*` 的 XHR 调用（浏览器 fetch 不自动带 Basic 凭据）。
+
 ## 数据持久化
 
 ```
 data/
-├── credentials.json   # 登录凭据（0600 权限）
-├── settings.json      # 签到设置
+├── credentials.json   # Altare 账号（AES-256-GCM 加密）
+├── settings.json      # 签到设置 + 面板密码哈希
 └── state.json         # tenant 等运行状态
 ```
+
 
 挂载到宿主机 `./data`，容器重建不丢登录。
 
@@ -198,11 +264,13 @@ Altare 服务端有全局限流。程序自带 6 次重试（间隔递增），�
 
 ## 安全提示
 
-- 凭据以明文 JSON 存在 `data/credentials.json`（权限 600）
-- 面板本身**没有独立密码**，仅有 Altare 登录态做会话隔离
-- **不要直接暴露公网**。建议：
-  - 只在内网访问
-  - 或前置反向代理 + Basic Auth
+- 凭据以 **AES-256-GCM 加密**存在 `data/credentials.json`（权限 600）
+- 面板有独立登录（scrypt 哈希 + 7 天会话 Cookie）
+- **必须设置** `ALTARE_PANEL_PASSWORD`（否则面板无认证）
+- **强烈建议设置** `ALTARE_ENC_KEY`（否则用内置默认密钥）
+- 即使有面板登录，仍建议**不要直接暴露公网**：
+  - 优先内网访问
+  - 或前置 NPM + HTTPS
   - 或用防火墙限定 IP
 
 ## 免责声明

@@ -5,7 +5,6 @@ services:
     container_name: ${CONTAINER_NAME:-altare-panel}
     restart: unless-stopped
     ports:
-      # 左边宿主机端口，可通过 PORT 环境变量覆盖
       - "${PORT:-8899}:8899"
     volumes:
       - ./data:/app/data
@@ -13,6 +12,13 @@ services:
       - TZ=${TZ:-Asia/Shanghai}
       - PORT=8899
       - DATA_DIR=/app/data
+      # ---- 面板登录（保护面板本身）----
+      # 不填 = 面板无认证，仅建议内网使用
+      - ALTARE_PANEL_USER=${ALTARE_PANEL_USER:-admin}
+      - ALTARE_PANEL_PASSWORD=${ALTARE_PANEL_PASSWORD:-}
+      # ---- 凭据加密密钥（强烈建议设置）----
+      # 不填则用内置默认值，仅防顺手看文件
+      - ALTARE_ENC_KEY=${ALTARE_ENC_KEY:-}
     networks:
       - panel-net
     logging:
@@ -23,10 +29,5 @@ services:
 
 networks:
   panel-net:
-    # NETWORK_NAME 指定网络名：
-    #   不填 → 创建名为 altare-panel-net 的独立网络
-    #   填了 → 使用该名字的网络
     name: ${NETWORK_NAME:-altare-panel-net}
-    # NETWORK_EXTERNAL=true 表示该网络已存在（外部创建），compose 只接入不创建
-    #   不填或 false → compose 自己创建/管理
     external: ${NETWORK_EXTERNAL:-false}
