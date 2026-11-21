@@ -80,17 +80,75 @@ docker compose up -d --build
 
 ## 配置
 
-| 环境变量 | 默认 | 说明 |
-|---|---|---|
-| `PORT` | `8899` | 面板端口 |
-| `DATA_DIR` | `/app/data` | 数据目录（凭据、设置） |
-| `TZ` | `Asia/Shanghai` | 时区，仅影响日志显示 |
+### 环境变量
 
-改端口：编辑 `docker-compose.yml`：
+复制 `.env.example` 为 `.env` 后按需修改：
+
+```bash
+cp .env.example .env
+```
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PORT` | `8899` | 宿主机访问端口 |
+| `CONTAINER_NAME` | `altare-panel` | 容器名 |
+| `TZ` | `Asia/Shanghai` | 时区，仅影响日志显示 |
+| `NETWORK_NAME` | `altare-panel-net` | Docker 网络名 |
+| `NETWORK_EXTERNAL` | `false` | 网络是否已存在（外部创建） |
+
+### 网络配置
+
+支持三种场景：
+
+**场景 A：默认（独立网络）**
+
+不配置任何网络变量，compose 自动创建 `altare-panel-net`：
+
+```bash
+docker compose up -d
+```
+
+适合单独部署，不需要和其他容器互通。
+
+**场景 B：接入已有网络（推荐配合反向代理）**
+
+如果已有 NPM / Traefik / Caddy 在跑，想让它们直接访问面板：
+
+```env
+NETWORK_NAME=npm_default
+NETWORK_EXTERNAL=true
+```
+
+```bash
+docker compose up -d
+```
+
+此时容器接入 `npm_default` 网络，反代可以直接用容器名 `altare-panel:8899` 访问，**不需要暴露宿主机端口**。
+
+> 查看现有网络：`docker network ls`
+
+**场景 C：自定义新网络名**
+
+想用自己起的名字，由 compose 创建：
+
+```env
+NETWORK_NAME=my-net
+NETWORK_EXTERNAL=false
+```
+
+### 端口
+
+改宿主机端口（容器内固定 8899）：
+
+```env
+PORT=8080
+```
+
+或在 `docker-compose.yml` 直接改：
 
 ```yaml
 ports:
-  - "8080:8899"   # 左边宿主机端口，右边容器内端口
+  - "8080:8899"
 ```
 
 ## 数据持久化
