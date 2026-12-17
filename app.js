@@ -137,6 +137,13 @@ const state = {
   heartbeatCount: 0,
   lastHeartbeat: null,
   lastLoginAt: null,
+  // 登录态维护（token 会过期，过期后自动重新登录，见 relogin）
+  tokenIssuedAt: null,
+  tokenExpiresAt: null,
+  authIdentifier: null,
+  reloginPromise: null,
+  reloginFailures: 0,
+  reloginLastAttemptAt: 0,
   lastAutoClaimDay: null,
   loggingIn: false,
   pendingChallenge: null,
@@ -168,7 +175,11 @@ function reloadPanelAuth() {
 }
 
 // ---------------- HTTP 客户端 ----------------
-function request(method, urlPath, body, opts = {}) {
+// 登录/注册/验证码这类认证接口：不携带旧 token，也不触发 401 自动重登（避免递归）
+const AUTH_FLOW_RE = /^\/api\/auth\/(login|register|logout|oauth|passkeys|discord|google|github)/;
+const isAuthFlowPath = (p) => AUTH_FLOW_RE.test(String(p || ''));
+
+function requestRaw(method, urlPath, body, opts = {}) {
   return new Promise((resolve) => {
     const url = new URL(CONFIG.baseUrl + urlPath);
     const data = body === undefined ? null : JSON.stringify(body);
@@ -178,7 +189,7 @@ function request(method, urlPath, body, opts = {}) {
       'Accept': 'application/json',
       ...(opts.headers || {}),
     };
-    if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
+    if (state.token && !isAuthFlowPath(urlPath)) headers['Authorization'] = `Bearer ${state.token}`;
     if (data) {
       headers['Content-Type'] = 'application/json';
       headers['Content-Length'] = Buffer.byteLength(data);
@@ -205,6 +216,150 @@ function request(method, urlPath, body, opts = {}) {
     if (data) req.write(data);
     req.end();
   });
+}
+
+// 所有业务请求统一入口：
+//   - 返回 401（token 过期/会话失效）→ 用保存的加密凭据自动重新登录 → 用新 token 重放一次原请求
+//   - 并发请求同时 401 时共享同一个 relogin（单飞），不会并发登录刷限流
+async function request(method, urlPath, body, opts = {}) {
+  const usedToken = state.token;
+  const res = await requestRaw(method, urlPath, body, opts);
+  if (res.status === 401 && !opts.noAuthRetry && !opts._authRetried && !isAuthFlowPath(urlPath)) {
+    // 若并发的另一个请求已经刷新过 token，直接用新 token 重试，不必再登录一次
+    const alreadyRefreshed = !!(state.token && state.token !== usedToken);
+    const ok = alreadyRefreshed || await relogin(`${method} ${urlPath} 返回 401`);
+    if (ok) return request(method, urlPath, body, { ...opts, _authRetried: true });
+  }
+  return res;
+}
+
+// ---------------- 登录态维护（过期自动重登） ----------------
+// Altare token 约 7 天过期。旧逻辑只在容器启动时登录一次，过期后心跳/签到/读写全部 401，
+// 且心跳只会“重建会话”却继续用旧 token，所以跑几天就不跑了。
+// 现在：① 依据 token 有效期提前续期；② 任何接口 401 时用加密保存的凭据自动重登并重放请求。
+
+function tokenExpiryFromJwt(token) {
+  try {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 3) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const payload = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+    if (payload && Number.isFinite(payload.exp)) return payload.exp * 1000;
+  } catch { }
+  return null;
+}
+
+function setAuthToken(token) {
+  state.token = token;
+  state.lastLoginAt = new Date().toISOString();
+  state.tokenIssuedAt = Date.now();
+  // 优先读 JWT 的 exp；不透明 token 用网页会话 7 天兜底
+  state.tokenExpiresAt = tokenExpiryFromJwt(token) || (state.tokenIssuedAt + CONFIG.sessionTtlMs);
+  saveRuntimeState();
+}
+
+function tokenNeedsRefresh() {
+  if (!state.token) return true;
+  if (!state.tokenExpiresAt) return false;
+  const ttl = Math.max(0, state.tokenExpiresAt - (state.tokenIssuedAt || state.tokenExpiresAt));
+  const lead = Math.min(12 * 3600 * 1000, Math.max(60 * 1000, ttl * 0.1)); // 提前 10%，最多 12 小时
+  return Date.now() >= state.tokenExpiresAt - lead;
+}
+
+function saveRuntimeState() {
+  saveJson(STATE_FILE, {
+    identifier: state.authIdentifier || state.pendingIdentifier || state.user?.username || null,
+    userTag: state.user?.tag,
+    tenantId: state.tenantId,
+    lastLoginAt: state.lastLoginAt,
+    tokenExpiresAt: state.tokenExpiresAt ? new Date(state.tokenExpiresAt).toISOString() : null,
+  });
+}
+
+function getSavedCreds() {
+  try {
+    const cred = credstore.loadEncrypted(CRED_FILE);
+    if (cred?.identifier && cred?.password) return cred;
+  } catch { }
+  return null;
+}
+
+async function relogin(reason = '401') {
+  if (state.reloginPromise) return state.reloginPromise;
+  const cred = getSavedCreds();
+  if (!cred) {
+    log('warn', `需要重新登录（${reason}），但没有保存的 Altare 凭据，请在面板手动登录`);
+    return false;
+  }
+  // 有未处理的验证码 challenge 时不重复发邮件；超过 30 分钟才允许重新发起
+  if (state.pendingChallenge) {
+    const age = Date.now() - new Date(state.pendingChallenge.createdAt).getTime();
+    if (age < 30 * 60 * 1000) return false;
+  }
+  const now = Date.now();
+  // 只有连续失败才退避；成功后不限制（并发 401 已由 reloginPromise 单飞合并）
+  const minGap = state.reloginFailures > 0
+    ? Math.min(15 * 60 * 1000, 15000 * Math.pow(2, state.reloginFailures - 1))
+    : 0;
+  if (minGap && now - state.reloginLastAttemptAt < minGap) return false;
+  state.reloginLastAttemptAt = now;
+
+  state.reloginPromise = (async () => {
+    state.pendingIdentifier = cred.identifier;
+    state.authIdentifier = cred.identifier;
+    log('info', `登录态需要刷新（${reason}），用已保存凭据自动重新登录…`);
+    let r = null;
+    for (let i = 0; i < 4; i++) {
+      r = await loginAttempt(cred.identifier, cred.password);
+      if (r.status === 200 && (r.body?.token || r.body?.status === 'challenge')) break;
+      if (r.status === 429 || r.body?.code === 'TRAFFIC_BUSY') {
+        log('warn', `自动重新登录被限流(429)，2s 后重试 (${i + 1}/4)`);
+        await new Promise((res) => setTimeout(res, 2000));
+        continue;
+      }
+      break;
+    }
+
+    if (r?.status === 200 && r.body?.token) {
+      setAuthToken(r.body.token);
+      state.pendingChallenge = null;
+      state.reloginFailures = 0;
+      log('success', '自动重新登录成功，登录态已刷新');
+      // 正常情况下 user/tenant 都已存在；缺失时补拉一次（这些请求禁止再触发 relogin，避免重入）
+      if (!state.user) {
+        const me = await request('GET', '/api/auth/me', undefined, { noAuthRetry: true });
+        if (me.status === 200 && me.body?.user) state.user = me.body.user;
+      }
+      if (!state.tenantId) {
+        const ts = await request('GET', '/api/tenants', undefined, { noAuthRetry: true });
+        const t = ts.body?.items?.[0];
+        if (t) {
+          state.tenantId = t.id;
+          saveRuntimeState();
+          await startServices();
+        }
+      }
+      return true;
+    }
+
+    if (r?.status === 200 && r.body?.status === 'challenge') {
+      setPendingChallenge(r);
+      state.reloginFailures = 0;
+      log('warn', '自动重新登录需要邮箱验证码：请打开面板输入验证码完成登录');
+      return false;
+    }
+
+    state.reloginFailures++;
+    const msg = r?.body?.error || r?.raw?.slice(0, 100) || `HTTP ${r?.status || 0}`;
+    log('warn', `自动重新登录失败: ${msg}（第 ${state.reloginFailures} 次，稍后自动重试）`);
+    return false;
+  })();
+
+  try {
+    return await state.reloginPromise;
+  } finally {
+    state.reloginPromise = null;
+  }
 }
 
 // ---------------- 登录 ----------------
@@ -246,8 +401,7 @@ async function submitChallenge(code) {
   }, { headers: { 'Content-Type': 'application/json' } });
 
   if (r.status === 200 && r.body?.token) {
-    state.token = r.body.token;
-    state.lastLoginAt = new Date().toISOString();
+    setAuthToken(r.body.token);
     state.pendingChallenge = null;
     log('success', '验证码校验通过，登录成功');
     await afterLogin();
@@ -284,6 +438,7 @@ async function resendChallenge() {
 async function login(identifier, password) {
   log('info', `登录 ${identifier} ...`);
   state.pendingIdentifier = identifier;
+  state.authIdentifier = identifier;
 
   let r = null;
   for (let i = 0; i < 6; i++) {
@@ -319,8 +474,7 @@ async function login(identifier, password) {
     throw new Error(`登录失败: ${msg}`);
   }
 
-  state.token = r.body.token;
-  state.lastLoginAt = new Date().toISOString();
+  setAuthToken(r.body.token);
   state.pendingChallenge = null;
   log('info', '登录成功');
 
@@ -365,12 +519,7 @@ async function afterLogin() {
   state.tenantId = t.id;
   log('info', `tenant: ${t.name} (${t.packageId})`);
 
-  saveJson(STATE_FILE, {
-    identifier: state.pendingIdentifier || state.user?.username,
-    userTag: state.user?.tag,
-    tenantId: state.tenantId,
-    lastLoginAt: state.lastLoginAt,
-  });
+  saveRuntimeState();
 
   // tenant 就绪后立刻启动服务（签到 + 挂机 + 调度器）
   await startServices();
@@ -480,6 +629,16 @@ function startHeartbeatLoop() {
       if (hb.status === 429) {
         state.afkConsecutiveErrors++;
         log('warn', `心跳限流(429)，会话保持 (连续${state.afkConsecutiveErrors}次)`);
+        return;
+      }
+
+      if (hb.status === 401) {
+        // request() 已经尝试过自动重新登录但没成功（例如等待邮箱验证码 / 网络故障）。
+        // 不清空 AFK 状态、不进入重建循环，等重登恢复后下一个心跳自然续上。
+        state.afkConsecutiveErrors++;
+        if (state.afkConsecutiveErrors <= 3) {
+          log('warn', '心跳返回 401（登录态失效），等待自动重新登录恢复');
+        }
         return;
       }
 
@@ -596,6 +755,11 @@ function startScheduler() {
 
   state.claimTimer = setInterval(async () => {
     try {
+      // ⓪ 登录态维护：token 临近过期时主动重新登录（401 兜底在 request() 里）
+      if (state.token && !state.pendingChallenge && tokenNeedsRefresh()) {
+        await relogin('token 即将过期');
+      }
+
       // ① 定时签到：到达当天随机时刻且今天还没签
       if (settings.autoClaim) {
         const now = new Date();
@@ -867,6 +1031,13 @@ async function load(){
       // 只有确认没在登录中，才显示"未连接"，避免过渡期误报
       const hint = document.getElementById('altareHint');
       if(!hint.innerHTML.includes('正在')) hint.textContent = '未连接 Altare 账号';
+    }
+
+    // 需要邮箱验证码（含自动重新登录触发）时，确保验证码输入框可见
+    if(d.pendingChallenge){
+      document.getElementById('altareForm').style.display = 'block';
+      document.getElementById('chBox').style.display = 'block';
+      document.getElementById('altareHint').textContent = '等待验证码（自动重新登录需要）';
     }
 
     if(d.wallet!=null){
@@ -1160,6 +1331,11 @@ const server = http.createServer(async (req, res) => {
     state.rewards = null;
     state.pendingChallenge = null;
     state.lastAutoClaimDay = null;
+    state.tokenIssuedAt = null;
+    state.tokenExpiresAt = null;
+    state.authIdentifier = null;
+    state.reloginFailures = 0;
+    state.reloginLastAttemptAt = 0;
     log('info', '已清除 Altare 凭据，请重新登录');
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ ok: true }));
@@ -1254,6 +1430,8 @@ const server = http.createServer(async (req, res) => {
       uptime: `${h}h${mn}m`,
       panelAuthEnabled: panelAuth.enabled,
       pendingChallenge: !!state.pendingChallenge,
+      tokenExpiresAt: state.tokenExpiresAt || null,
+      reloginFailures: state.reloginFailures,
       loggingIn: !!state.loggingIn,
       logs: state.logs.slice(0, 80),
     }));
