@@ -23,6 +23,7 @@ const credstore = require('./credstore');
 // ---------------- 配置 ----------------
 const CONFIG = {
   port: parseInt(process.env.PORT || '8899', 10),
+  host: process.env.HOST || '0.0.0.0',
   baseUrl: process.env.ALTARE_BASE_URL || 'https://console.altare.gg',
   dataDir: process.env.DATA_DIR || path.join(__dirname, 'data'),
   afkHeartbeatMs: 30000,
@@ -311,7 +312,7 @@ async function relogin(reason = '401') {
     let r = null;
     for (let i = 0; i < 4; i++) {
       r = await loginAttempt(cred.identifier, cred.password);
-      if (r.status === 200 && (r.body?.token || r.body?.status === 'challenge')) break;
+      if (r.status === 200 && (r.body?.token || isChallenge(r))) break;
       if (r.status === 429 || r.body?.code === 'TRAFFIC_BUSY') {
         log('warn', `自动重新登录被限流(429)，2s 后重试 (${i + 1}/4)`);
         await new Promise((res) => setTimeout(res, 2000));
@@ -342,7 +343,7 @@ async function relogin(reason = '401') {
       return true;
     }
 
-    if (r?.status === 200 && r.body?.status === 'challenge') {
+    if (r?.status === 200 && isChallenge(r)) {
       setPendingChallenge(r);
       state.reloginFailures = 0;
       log('warn', '自动重新登录需要邮箱验证码：请打开面板输入验证码完成登录');
@@ -367,6 +368,8 @@ async function relogin(reason = '401') {
 //   200 + {token}                     → 成功
 //   200 + {status:'challenge', ...}   → 需要两步验证码
 //   4xx                               → 失败
+function isChallenge(r) { const b = r && r.body; return !!(b && (b.status === 'challenge' || b.challenge)); }
+
 async function loginAttempt(identifier, password) {
   const r = await request('POST', '/api/auth/login', {
     identifier,
@@ -407,7 +410,7 @@ async function submitChallenge(code) {
     await afterLogin();
     return true;
   }
-  if (r.status === 200 && r.body?.status === 'challenge') {
+  if (r.status === 200 && isChallenge(r)) {
     setPendingChallenge(r);
     throw new Error('还需要进一步验证');
   }
@@ -448,7 +451,7 @@ async function login(identifier, password) {
     if (r.status === 200 && r.body?.token) break;
 
     // 需要验证码
-    if (r.status === 200 && r.body?.status === 'challenge') {
+    if (r.status === 200 && isChallenge(r)) {
       setPendingChallenge(r);
       return { needChallenge: true };
     }
@@ -464,7 +467,7 @@ async function login(identifier, password) {
     break;
   }
 
-  if (r.status === 200 && r.body?.status === 'challenge') {
+  if (r.status === 200 && isChallenge(r)) {
     setPendingChallenge(r);
     return { needChallenge: true };
   }
@@ -1465,8 +1468,8 @@ const server = http.createServer(async (req, res) => {
 
 // ---------------- 启动 ----------------
 (async () => {
-  server.listen(CONFIG.port, '0.0.0.0', () => {
-    log('success', `面板已启动 http://0.0.0.0:${CONFIG.port}`);
+  server.listen(CONFIG.port, CONFIG.host, () => {
+    log('success', `面板已启动 http://${CONFIG.host}:${CONFIG.port}`);
   });
 
   // 有已保存凭据则自动登录（免手动）
